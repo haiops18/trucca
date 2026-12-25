@@ -1,5 +1,11 @@
 # Lịch sử thay đổi
 
+## 2.2.0 – 2026-12-25
+
+- Sửa lỗi trang cảnh báo ngừng tự làm mới khi mạng/server chậm; tô nổi cảnh báo mới; báo khi dữ liệu trên màn hình cũ.
+- Thêm cột "IP hệ thống" (web + Excel) và tìm cảnh báo cũ theo khoảng thời gian. Migration `0004`; sao lưu DB trước
+  khi nâng cấp.
+
 ## 2.1.1 – 2026-11-13
 
 - Bản vá bảo mật: nâng FastAPI/Starlette (CVE DoS qua header Range trên file tĩnh/PDF, không cần đăng nhập), Jinja2,

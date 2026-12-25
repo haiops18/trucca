@@ -3,6 +3,29 @@
 Định dạng theo [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/), phiên bản theo [SemVer](https://semver.org/).
 Ghi chú vận hành chi tiết hơn ở `history.md`.
 
+## [2.2.0] – 2026-12-25
+
+### Added
+- Cột **IP hệ thống** trên web và Excel (cấu hình `labels.ip`), tìm kiếm và sắp xếp được theo IP.
+- **Tìm cảnh báo cũ trong khoảng thời gian** (từ – đến, tối đa 31 ngày; chọn nhanh 1 giờ / 24 giờ / 7 ngày / ca trước;
+  tuỳ chọn chỉ lấy cảnh báo phát sinh trong khoảng). API: tham số `from`, `to`, `started_only`.
+- Cảnh báo mới được tô nổi, kèm thanh "Có N cảnh báo mới" và số trên tiêu đề tab.
+- Banner "Dữ liệu trên màn hình đã cũ"; báo khi lâu không lấy được dữ liệu mới từ Alertmanager.
+
+### Fixed
+- Trang cảnh báo **ngừng tự làm mới** mà không báo lỗi khi lần tải đầu tiên bị treo, hoặc khi server trả lời chậm hơn
+  chu kỳ làm mới (lần tải sau huỷ lần trước). Nay mỗi lần tải có giới hạn thời gian, lỗi thì tự thử lại.
+- Trang ngừng làm mới khi tab bị ẩn/che khuất.
+- Chọn nhanh thời điểm bị lệch khi máy mở trang khác múi giờ với `timezone` của hệ thống.
+
+### Changed
+- Excel: cột "IP hệ thống" nằm sau "Hệ thống", các cột phía sau lùi một vị trí.
+
+### Migration notes
+- Migration `0004` thêm cột `ip`; lần khởi động đầu tự điền IP cho dữ liệu đã lưu.
+- Muốn quay lại 2.1.1 sau khi nâng cấp phải khôi phục bản sao lưu DB (bản cũ không nhận ra migration `0004`), nên hãy
+  `pg_dump` trước khi nâng cấp.
+
 ## [2.1.1] – 2026-11-13
 
 ### Security

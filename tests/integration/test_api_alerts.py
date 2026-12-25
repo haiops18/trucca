@@ -68,15 +68,15 @@ def test_excel_matches_web_order_and_filters(viewer, seeded):
     assert r.headers["content-type"].startswith("application/vnd.openxmlformats")
     ws = load_workbook(io.BytesIO(r.content)).active
     headers = [c.value for c in ws[1]]
-    assert headers[:7] == ["STT", "Tên cảnh báo", "Summary", "Thời gian bắt đầu", "Thời gian tồn",
-                           "Người xử lý", "Hệ thống"]
+    assert headers[:8] == ["STT", "Tên cảnh báo", "Summary", "Thời gian bắt đầu", "Thời gian tồn",
+                           "Người xử lý", "Hệ thống", "IP hệ thống"]
     rows = list(ws.iter_rows(min_row=2, values_only=True))
     assert [row[1] for row in rows] == web  # đúng thứ tự đang hiển thị
     assert [row[0] for row in rows] == list(range(1, len(rows) + 1))
     starts = [row[3] for row in rows]
     assert all(isinstance(s, datetime) for s in starts) and starts == sorted(starts, reverse=True)
     assert ws.cell(2, 4).number_format == "dd/mm/yyyy hh:mm:ss"
-    assert {row[7] for row in rows} == {"Warning"}
+    assert {row[8] for row in rows} == {"Warning"}
     # Giờ địa phương (Asia/Ho_Chi_Minh, UTC+7) của cảnh báo mới nhất trong nhóm warning (1 giờ trước)
     expected = (NOW.astimezone(__import__("zoneinfo").ZoneInfo("Asia/Ho_Chi_Minh"))).replace(tzinfo=None)
     assert abs((expected - starts[0]).total_seconds() - 3600) < 2

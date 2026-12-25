@@ -28,6 +28,7 @@ from .auth import service as auth
 from .collector import Collector
 from .config import AppConfig, ConfigError, ConfigManager
 from .db import alerts, audit_log, init_engine, occurrences, run_migrations, shift_snapshots
+from .ipaddr import refresh_ips
 from .logging_setup import setup_logging
 from .reports.render import ReportRenderer
 from .reports.service import finalize_due_shifts
@@ -132,6 +133,12 @@ def on_config_change(st: AppState) -> Any:
                 log.info("severity_renormalized", extra={"rows": n})
             except Exception:
                 log.exception("severity_renormalize_failed")
+        if old.labels.ip != new.labels.ip:
+            try:
+                n = refresh_ips(st.engine, new.labels.ip)
+                log.info("alert_ips_refreshed", extra={"rows": n})
+            except Exception:
+                log.exception("alert_ips_refresh_failed")
         for key in ("database", "server"):
             if getattr(old, key) != getattr(new, key):
                 log.warning("config_change_requires_restart", extra={"section": key})
@@ -180,6 +187,9 @@ def build_state(cfgm: ConfigManager) -> AppState:
     changed = renormalize(engine, cfg.severity_mapping)
     if changed:
         log.info("severity_renormalized", extra={"rows": changed})
+    changed = refresh_ips(engine, cfg.labels.ip)
+    if changed:
+        log.info("alert_ips_refreshed", extra={"rows": changed})
     auth.ensure_bootstrap_admin(engine, os.environ.get("TRUCCA_ADMIN_USERNAME"),
                                 os.environ.get("TRUCCA_ADMIN_PASSWORD"))
     check_output_dir(cfg.report.output_dir)

@@ -4,21 +4,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import ColumnElement, Select, Table, and_, case, func, literal, or_, select
+from sqlalchemy import ColumnElement, Select, Table, and_, case, cast, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import INET
 from sqlalchemy.engine import Engine
 
 from .db import alerts, occurrences
+from .ipaddr import ip_sort_key
 from .severity import LABELS as SEVERITY_LABELS
 from .severity import LEVELS as SEVERITY_LEVELS
 from .severity import RANK as SEVERITY_RANK
 from .severity import clean, parse_level
 from .timeutil import duration_seconds, format_duration
 
-SortKey = Literal["starts_at", "duration", "alertname", "summary", "owner", "application", "severity"]
-SORT_KEYS: tuple[str, ...] = ("starts_at", "duration", "alertname", "summary", "owner", "application", "severity")
+SortKey = Literal["starts_at", "duration", "alertname", "summary", "owner", "application", "ip", "severity"]
+SORT_KEYS: tuple[str, ...] = get_args(SortKey)
 # Mặc định: cảnh báo bắt đầu MỚI NHẤT ở trên cùng
 DEFAULT_SORT, DEFAULT_ORDER = "starts_at", "desc"
 DISPLAY_TIME_FORMAT = "%d/%m/%Y %H:%M:%S"
@@ -44,6 +46,20 @@ class AlertFilter:
         )
 
 
+@dataclass(frozen=True)
+class Lookup:
+    """Phạm vi tra cứu lịch sử: khoảng [start, end], hoặc một thời điểm (start == end)."""
+
+    start: datetime
+    end: datetime
+    is_range: bool = False
+    started_only: bool = False  # chỉ cảnh báo PHÁT SINH trong khoảng (bỏ cảnh báo bắt đầu từ trước)
+
+    @classmethod
+    def at(cls, moment: datetime) -> Lookup:
+        return cls(moment, moment)
+
+
 def _escape_like(s: str) -> str:
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -52,8 +68,10 @@ def _escape_like(s: str) -> str:
 MISSING = "__missing__"
 
 
-def _apply_filters(stmt: Select, t: Table, f: AlertFilter) -> Select:
-    """Bộ lọc + sắp xếp dùng chung cho bảng `alerts` (đang diễn ra) và `alert_occurrences` (lịch sử)."""
+def _apply_filters(stmt: Select, t: Table, f: AlertFilter, held_until_clear: bool = False) -> Select:
+    """Bộ lọc + sắp xếp dùng chung cho bảng `alerts` (đang diễn ra) và `alert_occurrences` (lịch sử).
+
+    `held_until_clear`: thời gian tồn tính tới lúc clear (tra cứu theo khoảng) thay vì tới một mốc chung."""
     for col, val in (
         (t.c.application, f.application),
         (t.c.owner, f.owner),
@@ -82,10 +100,14 @@ def _apply_filters(stmt: Select, t: Table, f: AlertFilter) -> Select:
                 t.c.owner.ilike(pat, escape="\\"),
                 t.c.application.ilike(pat, escape="\\"),
                 t.c.instance.ilike(pat, escape="\\"),
+                t.c.ip.ilike(pat, escape="\\"),
             )
         )
     # Sắp xếp phụ cố định để thứ tự ổn định giữa các lần refresh
-    if f.sort == "duration":
+    if f.sort == "duration" and held_until_clear:
+        held = func.coalesce(t.c.resolved_at, func.now()) - t.c.starts_at
+        primary = held.desc() if f.order == "desc" else held.asc()
+    elif f.sort == "duration":
         # thời gian tồn giảm dần <=> starts_at tăng dần
         primary = t.c.starts_at.asc() if f.order == "desc" else t.c.starts_at.desc()
     elif f.sort == "starts_at":
@@ -95,7 +117,7 @@ def _apply_filters(stmt: Select, t: Table, f: AlertFilter) -> Select:
                     else_=literal(0))
         primary = rank.desc() if f.order == "desc" else rank.asc()
     else:
-        col = t.c[f.sort]
+        col = cast(t.c.ip, INET) if f.sort == "ip" else t.c[f.sort]  # IP: 10.0.0.9 đứng trước 10.0.0.10
         primary = (col.asc() if f.order == "asc" else col.desc()).nulls_last()
     return stmt.order_by(primary, t.c.starts_at.asc(), t.c.fingerprint)
 
@@ -106,34 +128,44 @@ def fetch_active(engine: Engine, f: AlertFilter) -> list[dict[str, Any]]:
     stmt = select(
         alerts.c.fingerprint, alerts.c.alertname, alerts.c.summary, alerts.c.severity,
         alerts.c.severity_normalized, alerts.c.owner, alerts.c.application, alerts.c.instance,
-        alerts.c.starts_at, alerts.c.am_state,
+        alerts.c.ip, alerts.c.first_seen_at, alerts.c.starts_at, alerts.c.am_state,
     ).where(alerts.c.status == "active")
     with engine.connect() as conn:
         return [dict(r._mapping) for r in conn.execute(_apply_filters(stmt, alerts, f))]
 
 
-def active_at_condition(at: datetime) -> ColumnElement[bool]:
-    """Occurrence đang diễn ra tại thời điểm `at`: bắt đầu <= at và (chưa clear hoặc clear SAU at).
+def lookup_condition(lk: Lookup) -> ColumnElement[bool]:
+    """Occurrence có diễn ra trong phạm vi tra cứu: bắt đầu <= end và (chưa clear hoặc clear SAU start).
 
+    Với một thời điểm (start == end) đây chính là "đang diễn ra tại lúc đó".
     Bỏ các occurrence bị đóng vì không còn khớp filter cấu hình (giống báo cáo ca)."""
     o = occurrences.c
     return and_(
-        o.starts_at <= at,
-        or_(o.resolved_at.is_(None), o.resolved_at > at),
+        o.starts_at <= lk.end,
+        o.starts_at >= lk.start if lk.started_only else or_(o.resolved_at.is_(None), o.resolved_at > lk.start),
         or_(o.resolve_source.is_(None), o.resolve_source != "filtered_out"),
     )
 
 
-def fetch_at(engine: Engine, f: AlertFilter, at: datetime) -> list[dict[str, Any]]:
-    """Cảnh báo đang diễn ra TẠI thời điểm `at` (tra cứu lịch sử, bảng alert_occurrences) kèm thời điểm clear."""
+def fetch_history(engine: Engine, f: AlertFilter, lk: Lookup) -> list[dict[str, Any]]:
+    """Cảnh báo trong phạm vi tra cứu (bảng alert_occurrences) kèm thời điểm clear.
+
+    Tra theo khoảng: thêm `held_until` = thời điểm clear, để thời gian tồn là thời gian tồn thực tế của cảnh báo."""
     f = f.normalized()
     o = occurrences.c
     stmt = select(
         o.fingerprint, o.alertname, o.summary, o.severity, o.severity_normalized, o.owner, o.application,
-        o.instance, o.starts_at, o.resolved_at, literal(None).label("am_state"),
-    ).where(active_at_condition(at))
+        o.instance, o.ip, o.starts_at, o.resolved_at, literal(None).label("am_state"),
+    ).where(lookup_condition(lk))
+    if lk.is_range:
+        stmt = stmt.add_columns(o.resolved_at.label("held_until"))
     with engine.connect() as conn:
-        return [dict(r._mapping) for r in conn.execute(_apply_filters(stmt, occurrences, f))]
+        return [dict(r._mapping) for r in conn.execute(_apply_filters(stmt, occurrences, f, lk.is_range))]
+
+
+def held_seconds(r: dict[str, Any], now: datetime) -> float:
+    """Thời gian tồn: tới `held_until` nếu có (cảnh báo đã clear khi tra theo khoảng), ngược lại tới `now`."""
+    return duration_seconds(r["starts_at"], r.get("held_until"), now)
 
 
 def format_start(ts: datetime, tz: tzinfo | None) -> str:
@@ -159,12 +191,21 @@ def _severity_fields(level: str, raw: str) -> dict[str, str]:
     return {"severity": raw, "severity_level": level, "severity_label": SEVERITY_LABELS[level]}
 
 
+def _is_new(r: dict[str, Any], new_since: datetime | None) -> bool:
+    return new_since is not None and r.get("first_seen_at") is not None and r["first_seen_at"] > new_since
+
+
+def count_new(rows: list[dict[str, Any]], new_since: datetime | None) -> int:
+    """Số cảnh báo TrucCa ghi nhận sau `new_since` (trên dòng thô, trước khi gộp)."""
+    return sum(_is_new(r, new_since) for r in rows)
+
+
 def present_rows(rows: list[dict[str, Any]], now: datetime, missing_text: str,
-                 tz: tzinfo | None = None) -> list[dict[str, Any]]:
+                 tz: tzinfo | None = None, new_since: datetime | None = None) -> list[dict[str, Any]]:
     """STT đánh theo đúng thứ tự hiển thị (sau lọc + sắp xếp)."""
     out = []
     for i, r in enumerate(rows, 1):
-        secs = duration_seconds(r["starts_at"], None, now)
+        secs = held_seconds(r, now)
         out.append(
             {
                 "stt": i,
@@ -178,6 +219,8 @@ def present_rows(rows: list[dict[str, Any]], now: datetime, missing_text: str,
                 "application": r["application"] or missing_text,
                 **_severity_fields(r.get("severity_normalized") or "other", r["severity"] or ""),
                 "instance": r["instance"] or "",
+                "ip": r.get("ip") or "",
+                "is_new": _is_new(r, new_since),
                 "starts_at": r["starts_at"].isoformat(),
                 "starts_at_dt": r["starts_at"],
                 **(_status_fields(r["starts_at"], r["resolved_at"], tz) if "resolved_at" in r else {}),
@@ -199,11 +242,20 @@ def group_summary(summaries: list[str], instances: list[str], count: int) -> str
     return f"({count}) {uniq[0]} …" if uniq else ""
 
 
+def group_ip(ips: list[str | None]) -> str:
+    """IP hiển thị cho nhóm gộp: '10.0.0.1 (+2)' = 10.0.0.1 và 2 IP khác."""
+    uniq = sorted({ip for ip in ips if ip}, key=ip_sort_key)
+    if not uniq:
+        return ""
+    return uniq[0] if len(uniq) == 1 else f"{uniq[0]} (+{len(uniq) - 1})"
+
+
 def group_rows(rows: list[dict[str, Any]], now: datetime, missing_text: str, tz: tzinfo | None = None,
-               sort: str = DEFAULT_SORT, order: str = DEFAULT_ORDER) -> list[dict[str, Any]]:
+               sort: str = DEFAULT_SORT, order: str = DEFAULT_ORDER,
+               new_since: datetime | None = None) -> list[dict[str, Any]]:
     """Gộp các cảnh báo cùng alertname + application.
 
-    Thời gian bắt đầu của nhóm = cảnh báo bắt đầu sớm nhất (khớp với "Thời gian tồn" của nhóm). Khi sắp xếp theo
+    Thời gian bắt đầu của nhóm = cảnh báo bắt đầu sớm nhất; "Thời gian tồn" = cảnh báo tồn lâu nhất. Khi sắp xếp theo
     thời gian bắt đầu / thời gian tồn, các nhóm được sắp lại theo giá trị này; các cách sắp xếp khác giữ thứ tự
     dòng đầu tiên của mỗi nhóm. STT đánh lại theo thứ tự hiển thị cuối cùng.
     """
@@ -219,7 +271,7 @@ def group_rows(rows: list[dict[str, Any]], now: datetime, missing_text: str, tz:
             # Nhóm còn ít nhất 1 cảnh báo chưa clear -> Đang diễn ra; ngược lại lấy thời điểm clear muộn nhất
             pending = any(m["resolved_at"] is None for m in members)
             status = _status_fields(oldest, None if pending else max(m["resolved_at"] for m in members), tz)
-        secs = duration_seconds(oldest, None, now)
+        secs = max(held_seconds(m, now) for m in members)
         owners = sorted({m["owner"] for m in members if m["owner"]})
         sev = sorted({m["severity"] for m in members if m["severity"]})
         level = max((m.get("severity_normalized") or "other" for m in members),
@@ -238,6 +290,9 @@ def group_rows(rows: list[dict[str, Any]], now: datetime, missing_text: str, tz:
                 "application": app or missing_text,
                 **_severity_fields(level, ", ".join(sev)),
                 "instance": "",
+                "ip": group_ip([m.get("ip") for m in members]),
+                "is_new": any(_is_new(m, new_since) for m in members),
+                "held_secs": secs,
                 "starts_at": oldest.isoformat(),
                 "starts_at_dt": oldest,
                 **status,
@@ -246,8 +301,8 @@ def group_rows(rows: list[dict[str, Any]], now: datetime, missing_text: str, tz:
             }
         )
     if sort in ("starts_at", "duration"):
-        newest_first = (sort == "starts_at") == (order == "desc")
-        out.sort(key=lambda g: g["starts_at_dt"], reverse=newest_first)
+        key = "starts_at_dt" if sort == "starts_at" else "held_secs"
+        out.sort(key=lambda g: g[key], reverse=order == "desc")
     for i, g in enumerate(out, 1):
         g["stt"] = i
     return out
@@ -262,9 +317,12 @@ def severity_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+_INTERNAL_KEYS = ("starts_at_dt", "resolved_at_dt", "held_secs")
+
+
 def strip_internal(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Bỏ các trường nội bộ (datetime) trước khi trả JSON."""
-    return [{k: v for k, v in r.items() if k not in ("starts_at_dt", "resolved_at_dt")} for r in rows]
+    """Bỏ các trường nội bộ (datetime, số giây thô) trước khi trả JSON."""
+    return [{k: v for k, v in r.items() if k not in _INTERNAL_KEYS} for r in rows]
 
 
 def age_edges(handover_hours: float) -> list[float]:
@@ -295,7 +353,7 @@ def age_buckets(rows: list[dict[str, Any]], now: datetime, handover_hours: float
                         "level": min(4, round(i * 4 / max(1, len(bounds) - 2))),
                         "over_handover": lo >= handover_hours})
     for r in rows:
-        h = duration_seconds(r["starts_at"], None, now) / 3600
+        h = held_seconds(r, now) / 3600
         for b in buckets:
             if h >= b["min_hours"] and (b["max_hours"] is None or h < b["max_hours"]):
                 b["count"] += 1
@@ -309,15 +367,15 @@ def filter_age(rows: list[dict[str, Any]], now: datetime, min_hours: float | Non
         return rows
     out = []
     for r in rows:
-        h = duration_seconds(r["starts_at"], None, now) / 3600
+        h = held_seconds(r, now) / 3600
         if (min_hours is None or h >= min_hours) and (max_hours is None or h < max_hours):
             out.append(r)
     return out
 
 
-def filter_options(engine: Engine, at: datetime | None = None) -> dict[str, list[str]]:
-    """Giá trị cho các dropdown lọc: từ cảnh báo đang diễn ra, hoặc đang diễn ra tại thời điểm `at`."""
-    t, cond = (occurrences, active_at_condition(at)) if at is not None else (alerts, alerts.c.status == "active")
+def filter_options(engine: Engine, lookup: Lookup | None = None) -> dict[str, list[str]]:
+    """Giá trị cho các dropdown lọc: từ cảnh báo đang diễn ra, hoặc từ phạm vi tra cứu lịch sử."""
+    t, cond = (occurrences, lookup_condition(lookup)) if lookup else (alerts, alerts.c.status == "active")
     out: dict[str, list[str]] = {}
     with engine.connect() as conn:
         present = {r[0] for r in conn.execute(select(t.c.severity_normalized).where(cond).distinct())}

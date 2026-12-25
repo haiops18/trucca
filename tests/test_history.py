@@ -8,9 +8,9 @@ import pytest
 from fastapi import HTTPException
 from openpyxl import load_workbook
 
-from trucca.alerts_query import group_rows, present_rows
+from trucca.alerts_query import Lookup, group_rows, present_rows
 from trucca.export_xlsx import HEADERS, HISTORY_HEADERS, build_alerts_xlsx
-from trucca.web.api import parse_at
+from trucca.web.api import parse_at, parse_lookup
 
 TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 NOW = datetime(2026, 11, 12, 10, 0, tzinfo=UTC)
@@ -76,15 +76,59 @@ def test_group_status():
 def test_history_excel_columns():
     at = datetime(2026, 11, 12, 3, 0, tzinfo=UTC)
     rows = present_rows([raw("a", 5), raw("b", 3, resolved_h=2)], at, "-", TZ)
-    wb = load_workbook(io.BytesIO(build_alerts_xlsx(rows, NOW, tz=TZ, at=at)))
+    wb = load_workbook(io.BytesIO(build_alerts_xlsx(rows, NOW, tz=TZ, lookup=Lookup.at(at))))
     ws = wb.active
     hdr = [c.value for c in ws[1]]
     assert hdr == HISTORY_HEADERS
-    assert hdr[:7] == HEADERS[:7] and hdr[7:9] == ["Trạng thái", "Thời điểm clear"]
+    assert hdr[:8] == HEADERS[:8] and hdr[8:10] == ["Trạng thái", "Thời điểm clear"]
     assert ws.title == "Tai thoi diem 12-11-2026 10h00"
-    assert ws["H2"].value == "Đang diễn ra" and ws["I2"].value is None
-    assert ws["H3"].value == "Đã clear" and ws["I3"].is_date
-    assert ws["I3"].value == datetime(2026, 11, 12, 19, 0)  # giờ VN
+    assert ws["I2"].value == "Đang diễn ra" and ws["J2"].value is None
+    assert ws["I3"].value == "Đã clear" and ws["J3"].is_date
+    assert ws["J3"].value == datetime(2026, 11, 12, 19, 0)  # giờ VN
     # Chế độ thường giữ nguyên cột
     live = load_workbook(io.BytesIO(build_alerts_xlsx(rows, NOW, tz=TZ))).active
     assert [c.value for c in live[1]] == HEADERS
+
+
+# ---------- Tìm theo khoảng thời gian
+
+
+def _lookup(at="", start="", end="", started=False):
+    return parse_lookup(at, start, end, started, TZ, NOW)
+
+
+def test_parse_lookup_modes():
+    assert _lookup() is None
+    at = _lookup(at="2026-11-12T08:30")
+    assert not at.is_range and at.start == at.end == datetime(2026, 11, 12, 1, 30, tzinfo=UTC)
+    rng = _lookup(start="2026-11-11T08:00", end="2026-11-12T08:00", started=True)
+    assert rng.is_range and rng.started_only
+    assert (rng.start, rng.end) == (datetime(2026, 11, 11, 1, tzinfo=UTC), datetime(2026, 11, 12, 1, tzinfo=UTC))
+    assert _lookup(start="2026-11-12T08:00").end == NOW  # bỏ trống "đến" = tới hiện tại
+
+
+@pytest.mark.parametrize("kw,code", [
+    (dict(end="2026-11-12T08:00"), "invalid_range"),
+    (dict(start="2026-11-12T08:00", end="2026-11-12T08:00"), "invalid_range"),
+    (dict(start="2026-11-12T09:00", end="2026-11-12T08:00"), "invalid_range"),
+    (dict(at="2026-11-12T08:00", start="2026-11-12T07:00"), "invalid_range"),
+    (dict(start="2026-10-01T00:00", end="2026-11-12T08:00"), "range_too_long"),
+    (dict(start="2026-11-12T08:00", end="2026-11-13T08:00"), "future_at"),
+    (dict(start="abc"), "invalid_at"),
+])
+def test_parse_lookup_errors(kw, code):
+    with pytest.raises(HTTPException) as e:
+        _lookup(**kw)
+    assert e.value.status_code == 400 and e.value.detail["code"] == code
+
+
+def test_range_excel():
+    lk = _lookup(start="2026-11-11T08:00", end="2026-11-12T08:00")
+    row = {**raw("a", 5, resolved_h=-3), "ip": "10.0.0.1"}
+    row["held_until"] = row["resolved_at"]
+    rows = present_rows([row], NOW, "-", TZ)
+    assert rows[0]["duration"] == "2.0h"  # tới lúc clear, không phải tới bây giờ
+    ws = load_workbook(io.BytesIO(build_alerts_xlsx(rows, NOW, tz=TZ, lookup=lk))).active
+    assert [c.value for c in ws[1]] == HISTORY_HEADERS
+    assert ws.title == "11-11-2026 den 12-11-2026"
+    assert ws["H2"].value == "10.0.0.1" and ws["I2"].value == "Đã clear"

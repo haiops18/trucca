@@ -15,18 +15,30 @@
     if (method !== "GET") headers["X-CSRF-Token"] = csrf;
     let body;
     if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(opts.body); }
+    // Giới hạn thời gian áp dụng cho CẢ request (kể cả lúc đọc nội dung), và cả khi nơi gọi có signal riêng để huỷ
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), opts.timeout || 30000);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, opts.timeout || 30000);
+    const cancel = () => ctrl.abort();
+    if (opts.signal) {
+      if (opts.signal.aborted) cancel();
+      opts.signal.addEventListener("abort", cancel, { once: true });
+    }
     let resp;
-    try {
-      resp = await fetch(base + path, { method, headers, body, credentials: "same-origin", signal: opts.signal || ctrl.signal });
-    } catch (e) {
-      if (e.name === "AbortError") throw new ApiError("Máy chủ phản hồi quá lâu. Kiểm tra kết nối rồi thử lại.", 0, "timeout");
-      throw new ApiError("Không kết nối được tới máy chủ TrucCa. Kiểm tra mạng rồi thử lại.", 0, "network");
-    } finally { clearTimeout(timer); }
     let data = null;
-    const ctype = resp.headers.get("content-type") || "";
-    if (ctype.includes("application/json")) { try { data = await resp.json(); } catch (e) { data = null; } }
+    try {
+      resp = await fetch(base + path, { method, headers, body, credentials: "same-origin", signal: ctrl.signal });
+      const ctype = resp.headers.get("content-type") || "";
+      if (ctype.includes("application/json")) data = await resp.json();
+    } catch (e) {
+      if (timedOut) throw new ApiError("Máy chủ phản hồi quá lâu. Kiểm tra kết nối rồi thử lại.", 0, "timeout");
+      if (e.name === "AbortError") throw e; // nơi gọi chủ động huỷ
+      if (e instanceof SyntaxError) throw new ApiError("Máy chủ trả về dữ liệu không hợp lệ. Thử lại sau ít phút.", resp.status, "invalid");
+      throw new ApiError("Không kết nối được tới máy chủ TrucCa. Kiểm tra mạng rồi thử lại.", 0, "network");
+    } finally {
+      clearTimeout(timer);
+      if (opts.signal) opts.signal.removeEventListener("abort", cancel);
+    }
     if (!resp.ok) {
       const err = (data && data.error) || {};
       if (resp.status === 401 && !opts.noRedirect) { location.href = base + "/login"; }

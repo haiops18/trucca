@@ -28,6 +28,7 @@ from sqlalchemy.engine import Engine
 from . import __version__
 from .config import AppConfig, FiltersConfig, LabelsConfig
 from .db import alerts, occurrences
+from .ipaddr import extract_ip
 from .severity import SeverityMapping, normalize_severity
 from .timeutil import parse_am_time, utcnow
 
@@ -104,6 +105,7 @@ class FetchedAlert:
     ends_at: datetime | None
     am_state: str | None
     severity_normalized: str = "other"  # critical | warning | other (xem severity.py)
+    ip: str | None = None  # IP hệ thống (xem ipaddr.py)
 
 
 def _blank_to_none(v: Any) -> str | None:
@@ -144,6 +146,7 @@ def normalize_alert(raw: dict[str, Any], labels_cfg: LabelsConfig,
         starts_at=starts_at,
         ends_at=ends_at,
         am_state=status.get("state") if isinstance(status, dict) else None,
+        ip=extract_ip(labels, labels_cfg.ip),
     )
 
 
@@ -313,6 +316,7 @@ def _alert_values(a: FetchedAlert) -> dict[str, Any]:
         "owner": a.owner,
         "application": a.application,
         "instance": a.instance,
+        "ip": a.ip,
         "labels": a.labels,
     }
 
@@ -404,6 +408,7 @@ def apply_plan(engine: Engine, plan: Plan, now: datetime) -> None:
                     alertname=bindparam("alertname"), summary=bindparam("summary"), severity=bindparam("severity"),
                     severity_normalized=bindparam("severity_normalized"),
                     owner=bindparam("owner"), application=bindparam("application"), instance=bindparam("instance"),
+                    ip=bindparam("ip"),
                     labels=bindparam("labels"), annotations=bindparam("annotations"), am_state=bindparam("am_state"),
                 ),
                 [{"fp": a.fingerprint, **_alert_values(a), "annotations": a.annotations, "am_state": a.am_state}
@@ -418,6 +423,7 @@ def apply_plan(engine: Engine, plan: Plan, now: datetime) -> None:
                     alertname=bindparam("alertname"), summary=bindparam("summary"), severity=bindparam("severity"),
                     severity_normalized=bindparam("severity_normalized"),
                     owner=bindparam("owner"), application=bindparam("application"), instance=bindparam("instance"),
+                    ip=bindparam("ip"),
                     labels=bindparam("labels"),
                 ),
                 [{"fp": a.fingerprint, **_alert_values(a)} for a in plan.changed],

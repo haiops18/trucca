@@ -1,4 +1,4 @@
-// Trang cảnh báo đang diễn ra: lọc, sắp xếp, phân trang, tự làm mới, xuất Excel.
+// Trang cảnh báo: đang diễn ra (tự làm mới) và tra cứu cảnh báo cũ; lọc, sắp xếp, phân trang, xuất Excel.
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
@@ -12,15 +12,22 @@
   // Mặc định: cảnh báo bắt đầu mới nhất ở trên cùng
   const DEFAULT_SORT = "starts_at", DEFAULT_ORDER = "desc";
   const DESC_FIRST = new Set(["starts_at", "duration", "severity"]);
-  const pad = (n) => String(n).padStart(2, "0");
-  // Date -> giá trị cho <input type="datetime-local" step="1"> (giờ máy người dùng)
-  const toInputValue = (d) => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" +
-    pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  const REQUEST_TIMEOUT = 30000; // ms
+  const NEW_HIGHLIGHT = 120000; // ms: cảnh báo mới được tô nổi trong 2 phút
+  // Date -> giá trị cho <input type="datetime-local" step="1">, theo timezone của hệ thống (server hiểu giá trị này
+  // theo timezone cấu hình), không phụ thuộc múi giờ của máy đang mở trang.
+  let timeZone = "Asia/Ho_Chi_Minh";
+  const toInputValue = (d) => new Intl.DateTimeFormat("sv-SE", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).format(d).replace(" ", "T");
+  const hoursAgo = (h) => toInputValue(new Date(Date.now() - h * 3600 * 1000));
+  const withSeconds = (v) => (v && v.length === 16 ? v + ":00" : v);
 
   const state = {
     q: "", application: "", owner: "", alertname: "", severity: "",
     min_hours: null, max_hours: null, group: false,
-    at: "", // trống = đang diễn ra; có giá trị = tra cứu cảnh báo tại thời điểm đó
+    // Tra cứu lịch sử: `at` = tại một thời điểm; `from`/`to` = trong khoảng. Cả hai trống = đang diễn ra.
+    at: "", from: "", to: "", started_only: false,
     sort: DEFAULT_SORT, order: DEFAULT_ORDER, page: 1, page_size: 50,
   };
   let refreshSeconds = 30;
@@ -28,6 +35,14 @@
   let inflight = null;
   let buckets = [];
   let firstLoad = true;
+  let pollSeconds = 30;
+  let previousShift = null;
+  let failures = 0; // số lần tải lỗi liên tiếp
+  let lastSuccess = Date.now(); // lần gần nhất có dữ liệu mới trên màn hình
+  let dataVersion = null; // mốc dữ liệu đã thấy, để server biết cảnh báo nào là mới
+  const newSeen = new Map(); // khoá cảnh báo -> thời điểm bắt đầu tô nổi
+  let unseen = 0;
+  const pageTitle = document.title;
 
   // ---------- URL <-> state (giữ bộ lọc khi tải lại / chia sẻ link) ----------
   function readUrl() {
@@ -35,11 +50,26 @@
     FILTER_KEYS.forEach((k) => { if (p.has(k)) state[k] = p.get(k); });
     ["min_hours", "max_hours"].forEach((k) => { if (p.has(k) && p.get(k) !== "") state[k] = Number(p.get(k)); });
     if (p.has("group")) state.group = p.get("group") === "1";
-    if (p.has("at")) state.at = p.get("at");
+    if (p.has("from")) {
+      state.from = p.get("from"); state.to = p.get("to") || "";
+      state.started_only = p.get("started_only") === "true";
+    } else if (p.has("at")) state.at = p.get("at");
     if (p.has("sort")) state.sort = p.get("sort");
     if (p.has("order")) state.order = p.get("order") === "asc" ? "asc" : "desc";
     if (p.has("page")) state.page = Math.max(1, parseInt(p.get("page"), 10) || 1);
     if (p.has("page_size")) state.page_size = parseInt(p.get("page_size"), 10) || 50;
+  }
+
+  const mode = () => (state.from ? "range" : state.at ? "at" : "live");
+  const isHistory = () => mode() !== "live";
+
+  function timeParams() {
+    if (mode() === "at") return [["at", state.at]];
+    if (mode() !== "range") return [];
+    const out = [["from", state.from]];
+    if (state.to) out.push(["to", state.to]);
+    if (state.started_only) out.push(["started_only", "true"]);
+    return out;
   }
 
   function queryString(forExport) {
@@ -48,7 +78,7 @@
     if (state.min_hours != null) p.set("min_hours", state.min_hours);
     if (state.max_hours != null) p.set("max_hours", state.max_hours);
     if (state.group) p.set("group", forExport ? "true" : "1");
-    if (state.at) p.set("at", state.at);
+    timeParams().forEach(([k, v]) => p.set(k, v));
     p.set("sort", state.sort); p.set("order", state.order);
     if (!forExport) { p.set("page", state.page); p.set("page_size", state.page_size); }
     return p.toString();
@@ -80,47 +110,113 @@
       const multi = r.count > 1 ? '<span class="multi" title="' + r.count + ' cảnh báo được gộp">×' + r.count + "</span>" : "";
       const silenced = r.silenced ? '<span class="tag" title="Đang bị silence/inhibit trong Alertmanager">silenced</span>' : "";
       const sev = sevBadge(r);
-      return '<tr class="lvl-' + lvl + '">' +
+      const fresh = newSeen.has(alertKey(r));
+      const freshTag = fresh ? '<span class="tag tag-new">Mới</span>' : "";
+      return '<tr class="lvl-' + lvl + (fresh ? " is-new" : "") + '">' +
         "<td>" + r.stt + "</td>" +
-        '<td class="name">' + TC.esc(r.alertname) + multi + silenced + sev + "</td>" +
+        '<td class="name">' + TC.esc(r.alertname) + multi + silenced + freshTag + sev + "</td>" +
         '<td class="sum">' + TC.esc(r.summary) + "</td>" +
         '<td class="start" data-label="Bắt đầu"><time datetime="' + TC.esc(r.starts_at) + '">' + TC.esc(r.starts_at_display) + "</time></td>" +
         '<td class="dur" data-label="Thời gian tồn">' + TC.esc(r.duration) + "</td>" +
-        cell(r.owner, "", "Người xử lý") + cell(r.application, "", "Hệ thống") + statusCell(r) + "</tr>";
+        cell(r.owner, "", "Người xử lý") + cell(r.application, "", "Hệ thống") + ipCell(r) + statusCell(r) + "</tr>";
     }).join("");
   }
 
-  const isHistory = () => !!state.at;
-  const cols = () => (isHistory() ? 8 : 7);
+  const cols = () => (isHistory() ? 9 : 8);
+
+  const alertKey = (r) => r.fingerprint + "|" + r.starts_at;
+
+  function ipCell(r) {
+    const title = r.instance ? ' title="instance: ' + TC.esc(r.instance) + '"' : "";
+    return '<td class="ip' + (r.ip ? "" : " missing") + '" data-label="IP hệ thống"' + title + ">" + TC.esc(r.ip || "–") + "</td>";
+  }
 
   function statusCell(r) {
     if (!isHistory()) return "";
     if (r.status === "resolved") {
       return '<td class="status" data-label="Trạng thái"><span class="st st-resolved">Đã clear</span><small>lúc ' +
-        TC.esc(r.resolved_at_display) + " · tồn " + TC.esc(r.total_duration) + "</small></td>";
+        TC.esc(r.resolved_at_display) + (mode() === "at" ? ", tồn " + TC.esc(r.total_duration) : "") + "</small></td>";
     }
     return '<td class="status" data-label="Trạng thái"><span class="st st-active">Đang diễn ra</span><small>chưa clear tới nay</small></td>';
   }
 
   function renderMode(data) {
-    const hist = data.mode === "history";
+    const hist = data.mode !== "live";
+    const range = data.mode === "range";
     $("th-status").hidden = !hist;
     $("history-banner").hidden = !hist;
-    document.querySelector(".timebar").classList.toggle("on", hist);
-    // Dữ liệu tại một thời điểm trong quá khứ không đổi -> tắt tự làm mới
+    // Dữ liệu lịch sử không cần tự làm mới; nói rõ trên màn hình để không nhầm với danh sách đang diễn ra
     $("refresh-sel").disabled = hist;
-    $("refresh-sel").title = hist ? "Không tự làm mới khi xem thời điểm trong quá khứ" : "";
-    $("count-label").textContent = hist ? "cảnh báo đang diễn ra tại " + data.at_display : "cảnh báo đang diễn ra";
-    if (hist) {
-      $("history-at").textContent = data.at_display;
-      $("history-at").setAttribute("datetime", data.at);
-      let note = 'Danh sách là các cảnh báo đang diễn ra vào lúc đó. "Thời gian tồn" tính tới thời điểm đã chọn; cột "Trạng thái" cho biết hiện giờ cảnh báo đã clear hay vẫn còn.';
-      if (data.before_data) {
-        note = data.data_since_display
-          ? "Thời điểm này trước khi TrucCa bắt đầu lưu dữ liệu (" + data.data_since_display + "), kết quả có thể thiếu."
-          : "TrucCa chưa có dữ liệu lịch sử.";
-      }
-      $("history-text").textContent = note + " Dữ liệu được giữ " + data.retention_days + " ngày.";
+    $("refresh-sel").title = hist ? "Không tự làm mới khi xem cảnh báo cũ" : "";
+    if (!hist) { $("count-label").textContent = "cảnh báo đang diễn ra"; return; }
+    $("count-label").textContent = range
+      ? (data.started_only ? "cảnh báo phát sinh trong khoảng đã chọn" : "cảnh báo có diễn ra trong khoảng đã chọn")
+      : "cảnh báo đang diễn ra tại " + data.at_display;
+    $("history-title").textContent = range
+      ? "Đang xem cảnh báo cũ từ " + data.from_display + " đến " + data.to_display
+      : "Đang xem cảnh báo cũ tại thời điểm " + data.at_display;
+    let note = range
+      ? "Thời gian tồn tính tới lúc clear, hoặc tới bây giờ nếu chưa clear."
+      : "Thời gian tồn tính tới thời điểm đã chọn; cột Trạng thái là tình trạng hiện giờ.";
+    if (data.before_data) {
+      note = data.data_since_display
+        ? "TrucCa chỉ có dữ liệu từ " + data.data_since_display + " (giữ " + data.retention_days + " ngày), kết quả có thể thiếu."
+        : "TrucCa chưa có dữ liệu lịch sử.";
+    }
+    $("history-text").textContent = " Màn hình này không tự làm mới. " + note;
+  }
+
+  // Đồng bộ ô chọn thời gian với state
+  function renderTimebar() {
+    const m = mode();
+    document.querySelector('#timebar input[value="' + m + '"]').checked = true;
+    $("timebar").classList.toggle("on", m !== "live");
+    $("pane-at").hidden = m !== "at";
+    $("pane-range").hidden = m !== "range";
+    const now = toInputValue(new Date());
+    ["at", "from", "to"].forEach((k) => { $("f-" + k).value = state[k]; $("f-" + k).max = now; });
+    $("f-started").checked = state.started_only;
+    rangeError("");
+  }
+
+  function rangeError(msg) {
+    $("range-error").textContent = msg;
+    ["f-from", "f-to"].forEach((id) => { if (msg) $(id).setAttribute("aria-invalid", "true"); else $(id).removeAttribute("aria-invalid"); });
+  }
+
+  // ---------- Cảnh báo mới & dữ liệu cũ ----------
+  function trackNew(data) {
+    const now = Date.now();
+    newSeen.forEach((t, k) => { if (now - t > NEW_HIGHLIGHT) newSeen.delete(k); });
+    if (data.mode !== "live") { newSeen.clear(); setUnseen(0); return; }
+    data.items.forEach((r) => { if (r.is_new && !newSeen.has(alertKey(r))) newSeen.set(alertKey(r), now); });
+    if (data.new_count) setUnseen(unseen + data.new_count);
+    if (data.data_version) dataVersion = data.data_version;
+  }
+
+  function setUnseen(n) {
+    unseen = n;
+    const btn = $("new-notice");
+    btn.hidden = !n;
+    btn.textContent = n ? "Có " + TC.fmtNum(n) + " cảnh báo mới. Bấm để xem mới nhất trước" : "";
+    document.title = n ? "(" + n + ") " + pageTitle : pageTitle;
+  }
+
+  function showNewest() {
+    setUnseen(0);
+    state.sort = DEFAULT_SORT; state.order = DEFAULT_ORDER; state.page = 1;
+    $("table-wrap").scrollTop = 0;
+    load();
+  }
+
+  // Chạy độc lập với việc tải dữ liệu: dù việc tải hỏng kiểu gì, người trực vẫn biết màn hình đã cũ
+  function checkStale() {
+    const age = Math.round((Date.now() - lastSuccess) / 1000);
+    const stale = !isHistory() && refreshSeconds > 0 && age > Math.max(refreshSeconds * 2, refreshSeconds + 30);
+    $("stale-banner").hidden = !stale || !$("load-banner").hidden;
+    if (stale) {
+      $("stale-text").textContent = " Lần cập nhật gần nhất cách đây " +
+        (age < 120 ? age + " giây" : Math.floor(age / 60) + " phút") + ". TrucCa vẫn đang thử tải lại.";
     }
   }
 
@@ -157,6 +253,9 @@
     box.hidden = false;
     if (filtered) {
       box.innerHTML = "<h3>Không có cảnh báo khớp bộ lọc</h3><p>Thử bỏ bớt điều kiện lọc hoặc từ khoá tìm kiếm.</p><button type=\"button\" class=\"btn\" id=\"empty-clear\">Xoá bộ lọc</button>";
+    } else if (data.mode === "range") {
+      box.innerHTML = "<h3>Không có cảnh báo nào trong khoảng đã chọn</h3><p>" +
+        (data.started_only ? "Thử bỏ tick \"Chỉ cảnh báo phát sinh trong khoảng\" hoặc mở rộng khoảng thời gian." : "Thử mở rộng khoảng thời gian.") + "</p>";
     } else if (data.mode === "history") {
       box.innerHTML = "<h3>Không có cảnh báo nào đang diễn ra lúc " + TC.esc(data.at_display) + "</h3><p>" +
         (data.before_data ? "TrucCa chưa lưu dữ liệu ở thời điểm này." : "Thử chọn thời điểm khác.") + "</p>";
@@ -189,7 +288,7 @@
       "Từ " + data.handover_threshold_hours + "h trở lên cần bàn giao";
   }
 
-  function renderConn(col) {
+  function renderConn(col, serverNow) {
     const pill = $("conn-pill");
     const banner = $("conn-banner");
     if (col && col.last_error) {
@@ -198,6 +297,9 @@
       const last = col.last_success_at ? " Lần lấy dữ liệu thành công gần nhất: " + TC.fmtDateTime(col.last_success_at) + "." : "";
       $("conn-banner-text").textContent = " " + col.last_error.message + "." + last +
         " Dữ liệu đang hiển thị được giữ nguyên, không có cảnh báo nào bị đánh dấu clear.";
+    } else if (col && col.last_success_at && new Date(serverNow) - new Date(col.last_success_at) > Math.max(pollSeconds * 3, 120) * 1000) {
+      pill.className = "conn warn"; pill.textContent = "Alertmanager: chưa lấy được dữ liệu mới từ " + TC.fmtTime(col.last_success_at);
+      banner.hidden = true;
     } else if (col && col.last_success_at) {
       pill.className = "conn ok"; pill.textContent = "Alertmanager OK";
       banner.hidden = true;
@@ -245,14 +347,17 @@
   // ---------- Tải dữ liệu ----------
   async function loadFilters() {
     try {
-      const f = await TC.api("/api/alerts/filters" + (state.at ? "?at=" + encodeURIComponent(state.at) : ""));
+      const f = await TC.api("/api/alerts/filters" + (isHistory() ? "?" + new URLSearchParams(timeParams()) : ""));
       ["application", "owner", "alertname"].forEach((k) => fillSelect($("f-" + k), f[k] || [], state[k]));
       fillSelect($("f-severity"), SEV_ORDER, state.severity ? state.severity.toLowerCase() : "", sevLabel);
     } catch (e) { /* lỗi đã hiện ở banner chính khi load() */ }
   }
 
   async function load(opts) {
+    // Tự làm mới không bao giờ huỷ lần tải đang chạy (nếu không, server chậm hơn chu kỳ thì không lần nào xong)
+    if (inflight && opts && opts.auto) return;
     if (inflight) inflight.abort();
+    clearTimeout(timer);
     const ctrl = new AbortController();
     inflight = ctrl;
     writeUrl();
@@ -260,8 +365,11 @@
     if (firstLoad) renderSkeleton();
     $("table-wrap").setAttribute("aria-busy", "true");
     try {
-      const data = await TC.api("/api/alerts?" + queryString(false), { signal: ctrl.signal });
+      const since = !isHistory() && dataVersion ? "&new_since=" + encodeURIComponent(dataVersion) : "";
+      const data = await TC.api("/api/alerts?" + queryString(false) + since, { signal: ctrl.signal, timeout: REQUEST_TIMEOUT });
       if (ctrl !== inflight) return;
+      failures = 0;
+      lastSuccess = Date.now();
       state.page = data.page;
       $("load-banner").hidden = true;
       $("total-count").textContent = TC.fmtNum(data.total_alerts);
@@ -269,12 +377,13 @@
       $("updated-at").setAttribute("datetime", data.generated_at);
       if (data.sort) { state.sort = data.sort; state.order = data.order; renderSortHeaders(); }
       renderMode(data);
+      trackNew(data);
       renderAgeBar(data);
       renderSevCounts(data.severity_counts);
       renderRows(data.items);
       renderEmpty(data);
       renderChips();
-      renderConn(data.collector);
+      renderConn(data.collector, data.generated_at);
       const unit = state.group ? " nhóm" : " cảnh báo";
       $("result-summary").textContent = data.total
         ? "Hiển thị " + TC.fmtNum((data.page - 1) * data.page_size + 1) + "–" + TC.fmtNum(Math.min(data.page * data.page_size, data.total)) + " / " + TC.fmtNum(data.total) + unit
@@ -285,20 +394,30 @@
       firstLoad = false;
       if (opts && opts.withFilters) loadFilters();
     } catch (e) {
-      if (e.name === "AbortError" || ctrl !== inflight) return;
+      if (ctrl !== inflight) return;
+      failures += 1;
       $("load-banner").hidden = false;
-      $("load-banner-text").textContent = " " + e.message;
+      const kept = firstLoad ? "" : " Đang hiển thị dữ liệu lúc " + $("updated-at").textContent + ".";
+      const retry = isHistory() || !refreshSeconds ? "" : " Tự thử lại sau " + nextDelay() + " giây.";
+      $("load-banner-text").textContent = " " + e.message + kept + retry;
       if (firstLoad) { $("rows").innerHTML = ""; }
     } finally {
-      if (ctrl === inflight) { inflight = null; $("table-wrap").removeAttribute("aria-busy"); }
+      if (ctrl === inflight) { inflight = null; $("table-wrap").removeAttribute("aria-busy"); checkStale(); schedule(); }
     }
   }
 
-  function schedule() {
-    clearInterval(timer);
-    // Xem lịch sử: dữ liệu tại thời điểm đã chọn không đổi theo thời gian -> không tự làm mới
-    if (refreshSeconds > 0) timer = setInterval(() => { if (!document.hidden && !isHistory()) load({ withFilters: true }); }, refreshSeconds * 1000);
+  // Lỗi thì thử lại sớm hơn chu kỳ thường: 5, 10, 20... giây, tối đa bằng chu kỳ
+  function nextDelay() {
+    return failures ? Math.min(refreshSeconds, 5 * 2 ** Math.min(failures - 1, 6)) : refreshSeconds;
   }
+
+  // Lần tải kế tiếp được hẹn khi lần hiện tại kết thúc (dù thành công hay lỗi). Vẫn chạy khi tab bị ẩn/che khuất.
+  function schedule() {
+    clearTimeout(timer);
+    if (refreshSeconds > 0 && !isHistory()) timer = setTimeout(autoRefresh, nextDelay() * 1000);
+  }
+
+  function autoRefresh() { load({ withFilters: true, auto: true }); }
 
   function clearFilters() {
     FILTER_KEYS.forEach((k) => { state[k] = ""; });
@@ -321,7 +440,7 @@
     });
     $("clear-filters").addEventListener("click", clearFilters);
     $("f-group").addEventListener("change", (e) => { state.group = e.target.checked; state.page = 1; load(); });
-    $("refresh-sel").addEventListener("change", (e) => { refreshSeconds = Number(e.target.value); schedule(); });
+    $("refresh-sel").addEventListener("change", (e) => { refreshSeconds = Number(e.target.value); lastSuccess = Date.now(); if (!inflight) schedule(); });
     $("refresh-now").addEventListener("click", () => load({ withFilters: true }));
     $("page-size").addEventListener("change", (e) => { state.page_size = Number(e.target.value); state.page = 1; load(); });
     $("prev-page").addEventListener("click", () => { state.page = Math.max(1, state.page - 1); load(); });
@@ -361,36 +480,64 @@
       state.page = 1; load();
     });
     $("export-btn").addEventListener("click", () => TC.toast("Đang chuẩn bị file Excel…"));
-    document.addEventListener("visibilitychange", () => { if (!document.hidden && refreshSeconds > 0 && !isHistory()) load(); });
-    // ---- Tra cứu theo thời điểm
-    const atInput = $("f-at");
-    function setAt(value) {
-      state.at = value || "";
-      atInput.value = state.at;
-      state.page = 1;
+    const catchUp = () => { if (!document.hidden && refreshSeconds > 0 && !isHistory()) autoRefresh(); };
+    document.addEventListener("visibilitychange", catchUp);
+    window.addEventListener("online", catchUp);
+    window.addEventListener("pageshow", (e) => { if (e.persisted) catchUp(); });
+    setInterval(checkStale, 5000);
+    $("stale-reload").addEventListener("click", () => load({ withFilters: true }));
+    $("new-notice").addEventListener("click", showNewest);
+    // ---- Tra cứu cảnh báo cũ
+    function setTime(next) {
+      Object.assign(state, { at: "", from: "", to: "" }, next, { page: 1 });
+      if (!isHistory()) { lastSuccess = Date.now(); dataVersion = null; }
+      firstLoad = true; // dữ liệu của phạm vi cũ không được nằm lại trên màn hình dưới tiêu đề mới
+      renderTimebar();
       load({ withFilters: true });
     }
-    atInput.addEventListener("focus", () => { atInput.max = toInputValue(new Date()); });
-    atInput.addEventListener("change", () => {
-      const v = atInput.value;
-      if (v && new Date(v) > new Date()) { TC.toast("Không thể chọn thời điểm ở tương lai."); atInput.value = state.at; return; }
-      setAt(v && v.length === 16 ? v + ":00" : v);
-    });
-    document.querySelectorAll(".timebar [data-ago]").forEach((b) => b.addEventListener("click", () => {
-      setAt(toInputValue(new Date(Date.now() - Number(b.dataset.ago) * 3600 * 1000)));
+    const setLast = (h) => setTime({ from: hoursAgo(h), to: hoursAgo(0) });
+    function applyRange() {
+      const from = withSeconds($("f-from").value), to = withSeconds($("f-to").value) || hoursAgo(0);
+      if (!from) return rangeError("Chọn thời gian bắt đầu.");
+      if (from >= to) return rangeError("Thời gian bắt đầu phải trước thời gian kết thúc.");
+      if (to > hoursAgo(0)) return rangeError("Không thể chọn thời gian ở tương lai.");
+      setTime({ from, to, started_only: $("f-started").checked });
+    }
+    $("timebar").addEventListener("submit", (e) => { e.preventDefault(); if (mode() === "range") applyRange(); });
+    document.querySelectorAll('#timebar input[name="mode"]').forEach((el) => el.addEventListener("change", () => {
+      if (el.value === "at") setTime({ at: hoursAgo(1) });
+      else if (el.value === "range") setLast(24);
+      else setTime({});
     }));
-    $("at-clear").addEventListener("click", () => setAt(""));
-    $("history-exit").addEventListener("click", () => setAt(""));
+    $("f-at").addEventListener("change", () => {
+      const v = withSeconds($("f-at").value);
+      if (v > hoursAgo(0)) { TC.toast("Không thể chọn thời điểm ở tương lai."); $("f-at").value = state.at; return; }
+      if (v) setTime({ at: v });
+    });
+    document.querySelectorAll("[data-ago]").forEach((b) => b.addEventListener("click", () => setTime({ at: hoursAgo(Number(b.dataset.ago)) })));
+    document.querySelectorAll("[data-last]").forEach((b) => b.addEventListener("click", () => setLast(Number(b.dataset.last))));
+    $("prev-shift").addEventListener("click", () => setTime({
+      from: toInputValue(new Date(previousShift.start)), to: toInputValue(new Date(previousShift.end)),
+    }));
+    $("f-started").addEventListener("change", applyRange);
+    $("history-exit").addEventListener("click", () => setTime({}));
   }
 
   async function init() {
     let status = null;
-    try { status = await TC.api("/api/status"); } catch (e) { /* load() sẽ hiện lỗi */ }
+    try { status = await TC.api("/api/status", { timeout: 8000 }); } catch (e) { /* load() sẽ hiện lỗi */ }
     const hasUrl = location.search.length > 1;
     if (status) {
       refreshSeconds = status.refresh_seconds;
       state.page_size = status.page_size;
       state.group = status.group_default;
+      timeZone = status.timezone || timeZone;
+      pollSeconds = status.poll_interval_seconds || pollSeconds;
+      previousShift = status.previous_shift;
+      if (previousShift) {
+        $("prev-shift").hidden = false;
+        $("prev-shift").textContent = "Ca trước (" + previousShift.name + ")";
+      }
       if (status.current_shift) $("shift-now").textContent = "Đang trực " + status.current_shift.name;
     }
     if (hasUrl) readUrl();
@@ -403,12 +550,10 @@
     if (![...ps.options].some((o) => Number(o.value) === state.page_size)) ps.insertAdjacentHTML("beforeend", "<option>" + state.page_size + "</option>");
     ps.value = String(state.page_size);
     $("f-q").value = state.q;
-    $("f-at").value = state.at;
-    $("f-at").max = toInputValue(new Date());
+    renderTimebar();
     $("f-group").checked = state.group;
     bind();
-    await Promise.all([load(), loadFilters()]);
-    schedule();
+    load({ withFilters: true }); // load() tự hẹn lần làm mới kế tiếp
   }
 
   init();

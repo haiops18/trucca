@@ -10,11 +10,16 @@
     <span class="dot"></span>
     <div><strong>Không tải được danh sách cảnh báo</strong><span id="load-banner-text"></span></div>
   </div>
+  <div class="banner warn" id="stale-banner" role="alert" hidden>
+    <span class="dot"></span>
+    <div class="grow"><strong>Dữ liệu trên màn hình đã cũ</strong><span id="stale-text"></span></div>
+    <button type="button" class="btn btn-sm" id="stale-reload">Tải lại</button>
+  </div>
 
   <div class="banner info" id="history-banner" role="status" hidden>
     <span class="dot"></span>
-    <div class="grow"><strong>Đang xem cảnh báo tại thời điểm <time id="history-at"></time></strong>
-      <span id="history-text">Danh sách là các cảnh báo đang diễn ra vào lúc đó. "Thời gian tồn" tính tới thời điểm đã chọn; cột "Trạng thái" cho biết hiện giờ cảnh báo đã clear hay vẫn còn.</span></div>
+    <div class="grow"><strong id="history-title"></strong>
+      <span id="history-text"></span></div>
     <button type="button" class="btn btn-sm" id="history-exit">Về hiện tại</button>
   </div>
 
@@ -38,21 +43,42 @@
   </section>
 
   <section class="panel" style="margin-top:16px" aria-label="Danh sách cảnh báo">
-    <div class="timebar" role="group" aria-labelledby="at-label">
-      <label id="at-label" for="f-at">Xem tại thời điểm</label>
-      <input id="f-at" type="datetime-local" step="1" aria-describedby="at-hint">
-      <div class="presets" aria-label="Chọn nhanh">
-        <button type="button" class="btn btn-sm" data-ago="1">1 giờ trước</button>
-        <button type="button" class="btn btn-sm" data-ago="6">6 giờ trước</button>
-        <button type="button" class="btn btn-sm" data-ago="24">24 giờ trước</button>
-        <button type="button" class="btn btn-sm" id="at-clear">Hiện tại</button>
+    <form class="timebar" id="timebar" aria-label="Thời gian xem cảnh báo" novalidate>
+      <fieldset class="segmented">
+        <legend class="visually-hidden">Xem cảnh báo</legend>
+        <label><input type="radio" name="mode" value="live" checked><span>Đang diễn ra</span></label>
+        <label><input type="radio" name="mode" value="at"><span>Tại một thời điểm</span></label>
+        <label><input type="radio" name="mode" value="range"><span>Trong khoảng thời gian</span></label>
+      </fieldset>
+      <div class="timepane" id="pane-at" hidden>
+        <label for="f-at">Thời điểm</label>
+        <input id="f-at" type="datetime-local" step="1">
+        <div class="presets" role="group" aria-label="Chọn nhanh thời điểm">
+          <button type="button" class="btn btn-sm" data-ago="1">1 giờ trước</button>
+          <button type="button" class="btn btn-sm" data-ago="6">6 giờ trước</button>
+          <button type="button" class="btn btn-sm" data-ago="24">24 giờ trước</button>
+        </div>
       </div>
-      <span class="hint" id="at-hint">Để trống: cảnh báo đang diễn ra. Chọn thời điểm: tra cứu cảnh báo cũ (giờ hệ thống).</span>
-    </div>
+      <div class="timepane" id="pane-range" hidden>
+        <label for="f-from">Từ</label>
+        <input id="f-from" type="datetime-local" step="1" aria-describedby="range-error">
+        <label for="f-to">Đến</label>
+        <input id="f-to" type="datetime-local" step="1" aria-describedby="range-error">
+        <button type="submit" class="btn btn-primary btn-sm" id="range-apply">Tìm</button>
+        <div class="presets" role="group" aria-label="Chọn nhanh khoảng thời gian">
+          <button type="button" class="btn btn-sm" data-last="1">1 giờ qua</button>
+          <button type="button" class="btn btn-sm" data-last="24">24 giờ qua</button>
+          <button type="button" class="btn btn-sm" data-last="168">7 ngày qua</button>
+          <button type="button" class="btn btn-sm" id="prev-shift" hidden>Ca trước</button>
+        </div>
+        <label class="check"><input type="checkbox" id="f-started"> Chỉ cảnh báo phát sinh trong khoảng</label>
+        <span class="form-error" id="range-error" role="alert"></span>
+      </div>
+    </form>
     <form class="toolbar" id="filters" role="search">
       <div class="field field-q">
         <label for="f-q">Tìm kiếm</label>
-        <input id="f-q" name="q" type="search" placeholder="Tên cảnh báo, summary, người xử lý, hệ thống, instance" maxlength="200">
+        <input id="f-q" name="q" type="search" placeholder="Tên cảnh báo, summary, người xử lý, hệ thống, IP" maxlength="200">
       </div>
       <div class="field"><label for="f-application">Hệ thống</label><select id="f-application" name="application"><option value="">Tất cả</option></select></div>
       <div class="field"><label for="f-owner">Người xử lý</label><select id="f-owner" name="owner"><option value="">Tất cả</option></select></div>
@@ -76,6 +102,9 @@
         <a class="btn btn-primary btn-sm" id="export-btn" href="#" download>Xuất Excel</a>
       </div>
     </div>
+    <div class="newbar" role="status">
+      <button type="button" id="new-notice" hidden></button>
+    </div>
     <div class="table-wrap" id="table-wrap">
       <table class="data alerts" aria-describedby="result-summary">
         <thead>
@@ -87,6 +116,7 @@
             <th scope="col" data-sort="duration"><button type="button">Thời gian tồn <span class="arrow" aria-hidden="true">▲▼</span></button></th>
             <th scope="col" data-sort="owner"><button type="button">Người xử lý <span class="arrow" aria-hidden="true">▲▼</span></button></th>
             <th scope="col" data-sort="application"><button type="button">Hệ thống <span class="arrow" aria-hidden="true">▲▼</span></button></th>
+            <th scope="col" data-sort="ip"><button type="button">IP hệ thống <span class="arrow" aria-hidden="true">▲▼</span></button></th>
             <th scope="col" id="th-status" hidden>Trạng thái</th>
           </tr>
         </thead>

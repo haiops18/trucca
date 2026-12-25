@@ -39,6 +39,7 @@ labels:
   alertname: alertname          # cột "Tên cảnh báo"
   severity: severity            # bộ lọc "Mức độ"
   instance: instance            # dùng khi gộp nhóm: "(3) 10.0.0.1:9100 – 10.0.0.3:9100"
+  ip: [instance, app_ip, backend_ip]   # cột "IP hệ thống": thử lần lượt, lấy IPv4 đầu tiên (bỏ port)
   summary_annotation: summary   # annotation dùng làm cột "Summary"
 
 # Nhóm mức độ (bộ lọc "Mức độ", badge màu, số đếm, Excel). So khớp KHÔNG phân biệt hoa thường và bỏ khoảng

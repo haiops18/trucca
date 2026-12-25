@@ -13,7 +13,7 @@ T0 = datetime(2026, 11, 12, 1, 2, 3, tzinfo=UTC)  # = 12/11/2026 08:02:03 giờ 
 def row(i, **kw):
     base = {"stt": i, "alertname": "A", "summary": "s", "duration": "8d 9h", "duration_hours": 201.5,
             "owner": "(chưa gán)", "application": "APP", "count": 1, "starts_at_dt": T0,
-            "starts_at": T0.isoformat(), "severity_label": "Warning"}
+            "starts_at": T0.isoformat(), "severity_label": "Warning", "ip": "10.0.0.5"}
     base.update(kw)
     return base
 
@@ -27,8 +27,8 @@ def test_column_order_start_time_before_duration():
     headers = [c.value for c in ws[1]]
     assert headers == HEADERS
     # Đúng thứ tự yêu cầu; cột mới đứng ngay trước "Thời gian tồn"
-    assert headers[:7] == ["STT", "Tên cảnh báo", "Summary", "Thời gian bắt đầu", "Thời gian tồn",
-                           "Người xử lý", "Hệ thống"]
+    assert headers[:8] == ["STT", "Tên cảnh báo", "Summary", "Thời gian bắt đầu", "Thời gian tồn",
+                           "Người xử lý", "Hệ thống", "IP hệ thống"]
     assert headers.index("Thời gian bắt đầu") + 1 == headers.index("Thời gian tồn")
 
 
@@ -56,14 +56,14 @@ def test_xlsx_structure_and_injection():
     rows = [row(1, summary="=HYPERLINK(\"http://evil\")"), row(2, alertname="+cmd", count=3), row(3, owner="@x")]
     ws = load(rows)
     assert ws.freeze_panes == "A2"
-    assert ws.auto_filter.ref == "A1:I4"
+    assert ws.auto_filter.ref == "A1:J4"
     # Lưu dạng chuỗi (không phải công thức) và có quote prefix
     c = ws["C2"]
     assert c.data_type == "s" and c.value.startswith("=") and c.quotePrefix
     assert ws["B3"].value == "+cmd ×3" and ws["B3"].quotePrefix
     assert ws["F4"].quotePrefix  # Người xử lý
-    assert ws["E2"].value == "8d 9h" and ws["I2"].value == 201.5
-    assert ws["H2"].value == "Warning"
+    assert ws["E2"].value == "8d 9h" and ws["J2"].value == 201.5
+    assert ws["H2"].value == "10.0.0.5" and ws["I2"].value == "Warning"
     assert ws["C2"].alignment.wrap_text
 
 

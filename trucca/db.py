@@ -48,6 +48,7 @@ alerts = Table(
     Column("owner", Text),
     Column("application", Text),
     Column("instance", Text),
+    Column("ip", String(15)),  # IPv4 lấy từ labels theo cấu hình labels.ip (xem ipaddr.py)
     Column("labels", JSONB, nullable=False),
     Column("annotations", JSONB, nullable=False),
     Column("starts_at", TS, nullable=False),
@@ -77,6 +78,7 @@ occurrences = Table(
     Column("owner", Text),
     Column("application", Text),
     Column("instance", Text),
+    Column("ip", String(15)),  # IPv4 lấy từ labels theo cấu hình labels.ip (xem ipaddr.py)
     Column("labels", JSONB, nullable=False),
     Column("starts_at", TS, nullable=False),
     Column("first_seen_at", TS, nullable=False),

@@ -9,9 +9,11 @@ from zoneinfo import ZoneInfo
 
 import xlsxwriter
 
+from .alerts_query import Lookup
+
 # Thứ tự cột giống bảng trên web; "Mức độ" (nhóm chuẩn hoá) và "Số giờ tồn" (số, để lọc/sắp xếp) ở cuối.
 HEADERS = ["STT", "Tên cảnh báo", "Summary", "Thời gian bắt đầu", "Thời gian tồn", "Người xử lý", "Hệ thống",
-           "Mức độ", "Số giờ tồn"]
+           "IP hệ thống", "Mức độ", "Số giờ tồn"]
 COL_START = HEADERS.index("Thời gian bắt đầu")
 DATETIME_FORMAT = "dd/mm/yyyy hh:mm:ss"
 _DEFAULT_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -39,8 +41,9 @@ def _local_naive(value: Any, tz: tzinfo) -> datetime | None:
     return value
 
 
-# Chế độ tra cứu theo thời điểm: thêm trạng thái hiện tại + thời điểm clear ngay sau "Hệ thống"
-HISTORY_HEADERS = [*HEADERS[:7], "Trạng thái", "Thời điểm clear", *HEADERS[7:]]
+# Chế độ tra cứu lịch sử: thêm trạng thái hiện tại + thời điểm clear ngay sau "IP hệ thống"
+_AFTER_IP = HEADERS.index("IP hệ thống") + 1
+HISTORY_HEADERS = [*HEADERS[:_AFTER_IP], "Trạng thái", "Thời điểm clear", *HEADERS[_AFTER_IP:]]
 
 # (tiêu đề, khoá dữ liệu, kiểu, độ rộng min, độ rộng max)
 _COLUMNS: dict[str, tuple[str, str, int, int]] = {
@@ -51,6 +54,7 @@ _COLUMNS: dict[str, tuple[str, str, int, int]] = {
     "Thời gian tồn": ("duration", "text", 14, 16),
     "Người xử lý": ("owner", "text", 14, 40),
     "Hệ thống": ("application", "text", 14, 40),
+    "IP hệ thống": ("ip", "text", 16, 22),
     "Trạng thái": ("status_label", "text", 13, 16),
     "Thời điểm clear": ("resolved_at", "datetime", 20, 20),
     "Mức độ": ("severity_label", "text", 10, 12),
@@ -58,17 +62,27 @@ _COLUMNS: dict[str, tuple[str, str, int, int]] = {
 }
 
 
+def _titles(lookup: Lookup | None, tz: tzinfo) -> tuple[str, str]:
+    """(tên sheet - tối đa 31 ký tự, tiêu đề file)."""
+    if lookup is None:
+        return "Canh bao dang dien ra", "Cảnh báo đang diễn ra"
+    start, end = lookup.start.astimezone(tz), lookup.end.astimezone(tz)
+    if lookup.is_range:
+        return (f"{start:%d-%m-%Y} den {end:%d-%m-%Y}",
+                f"Cảnh báo từ {start:%d/%m/%Y %H:%M:%S} đến {end:%d/%m/%Y %H:%M:%S}")
+    return f"Tai thoi diem {start:%d-%m-%Y %Hh%M}", f"Cảnh báo tại thời điểm {start:%d/%m/%Y %H:%M:%S}"
+
+
 def build_alerts_xlsx(rows: list[dict[str, Any]], generated_at: datetime, title: str = "",
-                      tz: tzinfo | None = None, at: datetime | None = None) -> bytes:
+                      tz: tzinfo | None = None, lookup: Lookup | None = None) -> bytes:
     """Xuất đúng thứ tự `rows` (đã lọc + sắp xếp như trên web).
 
-    `at` khác None: chế độ tra cứu cảnh báo tại thời điểm đó (thêm cột Trạng thái, Thời điểm clear;
-    "Thời gian tồn" tính tới `at`)."""
+    `lookup` khác None: tra cứu lịch sử (thêm cột Trạng thái, Thời điểm clear)."""
     tz = tz or _DEFAULT_TZ
-    headers = HISTORY_HEADERS if at is not None else HEADERS
+    headers = HISTORY_HEADERS if lookup else HEADERS
     buf = io.BytesIO()
     wb = xlsxwriter.Workbook(buf, {"in_memory": True, "strings_to_formulas": False, "strings_to_urls": False})
-    sheet = f"Tai thoi diem {at.astimezone(tz):%d-%m-%Y %Hh%M}" if at is not None else "Canh bao dang dien ra"
+    sheet, default_title = _titles(lookup, tz)
     ws = wb.add_worksheet(sheet)
 
     hdr = wb.add_format({"bold": True, "bg_color": "#1F4E79", "font_color": "#FFFFFF", "border": 1,
@@ -124,8 +138,6 @@ def build_alerts_xlsx(rows: list[dict[str, Any]], generated_at: datetime, title:
     last_row = max(len(rows), 1)
     ws.autofilter(0, 0, last_row, len(headers) - 1)
     ws.freeze_panes(1, 0)
-    default_title = (f"Cảnh báo tại thời điểm {at.astimezone(tz):%d/%m/%Y %H:%M:%S}" if at is not None
-                     else "Cảnh báo đang diễn ra")
     wb.set_properties({"title": title or default_title, "author": "TrucCa",
                        "comments": f"Xuất lúc {generated_at.isoformat()}"})
     wb.close()

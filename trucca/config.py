@@ -89,6 +89,8 @@ class LabelsConfig(_Base):
     alertname: str = "alertname"
     severity: str = "severity"
     instance: str = "instance"
+    # Cột "IP hệ thống": thử lần lượt các label này, lấy IPv4 đầu tiên tìm thấy
+    ip: list[str] = ["instance", "app_ip", "backend_ip"]
     summary_annotation: str = "summary"
 
 

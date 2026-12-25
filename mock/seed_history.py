@@ -50,7 +50,7 @@ def main() -> None:
                 resolved = now - timedelta(minutes=1)
             rows.append({
                 "fingerprint": f"seed-{d}-{i}", "alertname": name, "summary": summary.format(inst=inst),
-                "severity": severity, "owner": None, "application": app, "instance": inst,
+                "severity": severity, "owner": None, "application": app, "instance": inst, "ip": inst.split(":")[0],
                 "labels": {"alertname": name, "application": app, "severity": severity, "instance": inst},
                 "starts_at": starts, "first_seen_at": starts, "resolved_at": resolved, "resolve_source": "api_missing",
             })

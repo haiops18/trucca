@@ -92,10 +92,10 @@ def test_history_excel(viewer, history):
     assert "canh-bao-tai-thoi-diem_" in r.headers["content-disposition"]
     ws = load_workbook(io.BytesIO(r.content)).active
     hdr = [c.value for c in ws[1]]
-    assert hdr[7:9] == ["Trạng thái", "Thời điểm clear"]
+    assert hdr[8:10] == ["Trạng thái", "Thời điểm clear"]
     rows = {row[1]: row for row in ws.iter_rows(min_row=2, values_only=True)}
-    assert rows["Alert h-active"][7] == "Đang diễn ra" and rows["Alert h-active"][8] is None
-    assert rows["Alert h-cleared-later"][7] == "Đã clear" and isinstance(rows["Alert h-cleared-later"][8], datetime)
+    assert rows["Alert h-active"][8] == "Đang diễn ra" and rows["Alert h-active"][9] is None
+    assert rows["Alert h-cleared-later"][8] == "Đã clear" and isinstance(rows["Alert h-cleared-later"][9], datetime)
 
 
 @pytest.mark.parametrize("value,code", [("2099-01-01T00:00", "future_at"), ("hôm qua", "invalid_at")])
@@ -110,3 +110,49 @@ def test_history_requires_login(app_client):
 
     anon = TestClient(app_client[0], follow_redirects=False)
     assert anon.get("/api/alerts", params={"at": _at(T)}).status_code == 401
+
+
+# ---------- Tìm theo khoảng [T-2h, T]
+
+
+def _range(sess, **params):
+    data = _get(sess, **{"from": _at(T - timedelta(hours=2)), "to": _at(T), **params})
+    return data, [i["fingerprint"] for i in data["items"] if i["fingerprint"].startswith("h-")]
+
+
+def test_range_overlap(viewer, history):
+    data, fps = _range(viewer)
+    assert data["mode"] == "range" and data["from_display"] and data["to_display"] and data["started_only"] is False
+    # Có diễn ra trong khoảng, kể cả bắt đầu từ trước và đã clear trong khoảng
+    assert set(fps) == {"h-active", "h-cleared-later", "h-cleared-before", "h-exact"}
+    items = {i["fingerprint"]: i for i in data["items"]}
+    assert items["h-cleared-before"]["duration"] == "9.0h"  # 10h trước T -> clear 1h trước T
+    assert items["h-cleared-before"]["status"] == "resolved" and items["h-active"]["status"] == "active"
+
+
+def test_range_started_only(viewer, history):
+    assert _range(viewer, started_only="true")[1] == ["h-exact"]
+
+
+def test_range_sorted_by_real_duration(viewer, history):
+    data, _ = _range(viewer, sort="duration", order="desc")
+    hours = [i["duration_hours"] for i in data["items"]]
+    assert hours == sorted(hours, reverse=True)
+    grouped = _get(viewer, **{"from": _at(T - timedelta(hours=2)), "to": _at(T)}, sort="duration", group="true")
+    hours = [i["duration_hours"] for i in grouped["items"]]
+    assert hours == sorted(hours, reverse=True) and "held_secs" not in grouped["items"][0]
+
+
+def test_range_filters_and_excel(viewer, history):
+    params = {"from": _at(T - timedelta(hours=2)), "to": _at(T), "application": "ERP"}
+    assert {i["fingerprint"] for i in _get(viewer, **params)["items"]} == {"h-exact"}
+    r = viewer.get("/api/alerts/export.xlsx", params=params)
+    assert r.status_code == 200 and "_den_" in r.headers["content-disposition"]
+    assert load_workbook(io.BytesIO(r.content)).active["B2"].value == "Alert h-exact"
+    opts = viewer.get("/api/alerts/filters", params={k: params[k] for k in ("from", "to")}).json()
+    assert {"ERP", "HIS"} <= set(opts["application"])
+
+
+def test_range_bad_params(viewer):
+    r = viewer.get("/api/alerts", params={"from": _at(T), "to": _at(T - timedelta(hours=1))})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_range"

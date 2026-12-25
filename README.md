@@ -52,6 +52,7 @@ trucca/                 mã nguồn ứng dụng
   config.py             đọc + validate config (pydantic)
   collector.py          gọi Alertmanager, reconcile, ghi DB
   alerts_query.py       lọc / sắp xếp / gộp nhóm cảnh báo đang diễn ra
+  ipaddr.py             lấy IP hệ thống từ label (thu thập + điền lại dữ liệu cũ)
   severity.py           chuẩn hoá mức độ (critical / warning / other) theo severity_mapping
   export_xlsx.py        xuất Excel
   reports/calc.py       tính số liệu báo cáo ca (hàm thuần, có unit test)
@@ -72,7 +73,7 @@ scripts/package-image.sh đóng gói image thành file phát hành
 
 | Bảng | Ý nghĩa |
 |---|---|
-| `alerts` | trạng thái mới nhất mỗi `fingerprint` (active/resolved) – nguồn của bảng "đang diễn ra"; `severity` (gốc) + `severity_normalized` |
+| `alerts` | trạng thái mới nhất mỗi `fingerprint` (active/resolved) – nguồn của bảng "đang diễn ra"; `severity` (gốc) + `severity_normalized`, `ip` |
 | `alert_occurrences` | mỗi lần **phát sinh** là 1 dòng (`starts_at`, `resolved_at`, `resolve_source`) – nguồn của báo cáo ca |
 | `shift_snapshots` | số liệu báo cáo chốt lúc hết ca (JSON) + đường dẫn PDF |
 | `users`, `sessions`, `audit_log` | người dùng, phiên đăng nhập, nhật ký thao tác |
@@ -247,6 +248,9 @@ labels:
   application: service
 ```
 
+Cột "IP hệ thống" lấy từ danh sách label, thử lần lượt: `ip: [instance, app_ip, backend_ip]`. Đổi danh sách này rồi nạp
+lại cấu hình, dữ liệu đã lưu cũng được tính lại.
+
 Cảnh báo thiếu label hiển thị `(chưa gán)` (đổi bằng `display.missing_label_text`) và lọc được bằng mục
 "(chưa gán)" trong dropdown.
 
@@ -269,7 +273,7 @@ shifts:
 
 Cột (web và Excel cùng thứ tự):
 
-`STT | Tên cảnh báo | Summary | Thời gian bắt đầu | Thời gian tồn | Người xử lý | Hệ thống`
+`STT | Tên cảnh báo | Summary | Thời gian bắt đầu | Thời gian tồn | Người xử lý | Hệ thống | IP hệ thống`
 
 Excel có thêm 2 cột cuối: `Mức độ` (Critical / Warning / Khác) và `Số giờ tồn` (số, để lọc/sắp xếp trong Excel).
 
@@ -277,30 +281,48 @@ Excel có thêm 2 cột cuối: `Mức độ` (Critical / Warning / Khác) và `
   (mặc định Asia/Ho_Chi_Minh). Trong Excel là kiểu ngày giờ thật (định dạng `dd/mm/yyyy hh:mm:ss`), lọc/sắp xếp được.
 - **Sắp xếp mặc định: cảnh báo bắt đầu MỚI NHẤT ở trên cùng** (`startsAt` giảm dần). Bấm tiêu đề cột để đổi
   (bấm lại để đảo chiều). Khi bật "Gộp cảnh báo", thời gian bắt đầu của nhóm là cảnh báo sớm nhất trong nhóm.
+- **IP hệ thống**: IPv4 đầu tiên tìm thấy trong các label ở `labels.ip` (mặc định `instance`, `app_ip`, `backend_ip`),
+  bỏ port. Không có thì hiện `–`. Tìm kiếm và sắp xếp được theo IP; khi gộp nhóm hiện dạng `10.0.0.1 (+2)`. Rê chuột
+  vào ô để xem `instance` gốc.
 - **STT** đánh lại theo đúng thứ tự đang hiển thị sau khi lọc / sắp xếp.
 - **Xuất Excel** dùng đúng bộ lọc và thứ tự sắp xếp đang hiển thị trên web (không phân trang).
 - Báo cáo cuối ca (PDF): mục "Cảnh báo tồn cần bàn giao" có thêm thời gian bắt đầu, **vẫn sắp theo thời gian tồn
   giảm dần** như mẫu; bố cục và các mục khác giữ nguyên.
 
-### Tra cứu cảnh báo cũ (xem tại một thời điểm)
+### Tự làm mới
 
-Ô **"Xem tại thời điểm"** phía trên bộ lọc (có nút chọn nhanh 1 / 6 / 24 giờ trước):
+- Trang tự tải lại theo `display.refresh_seconds` (đổi được trên giao diện), kể cả khi tab đang bị ẩn/che khuất.
+- Mỗi lần tải có giới hạn 30 giây. Lỗi hoặc quá thời gian: giữ dữ liệu cũ, hiện banner lỗi và tự thử lại sau 5, 10,
+  20… giây (tối đa bằng chu kỳ làm mới). Tự làm mới không huỷ lần tải đang chạy, nên server chậm vẫn cập nhật được.
+- **Cảnh báo mới** được tô nổi trong 2 phút kèm nhãn "Mới"; thanh "Có N cảnh báo mới" và số trên tiêu đề tab giữ tới
+  khi bấm vào. Số này tính theo bộ lọc đang áp dụng.
+- Quá 2 chu kỳ (ít nhất chu kỳ + 30 giây) không cập nhật được: hiện banner "Dữ liệu trên màn hình đã cũ".
+- Vì tab ẩn vẫn tải dữ liệu, phiên đăng nhập không hết hạn do không hoạt động chừng nào trang cảnh báo còn mở.
 
-- **Để trống (mặc định):** hiển thị cảnh báo đang diễn ra, tự làm mới như bình thường.
-- **Chọn một thời điểm:** hiển thị các cảnh báo **đang diễn ra tại thời điểm đó** (bắt đầu trước hoặc đúng lúc đó và
-  chưa clear tại lúc đó), kèm cột **Trạng thái** hiện tại: *Đang diễn ra* (chưa clear tới nay) hoặc *Đã clear lúc …*
-  (kèm tổng thời gian tồn). "Thời gian tồn" và thanh nhóm tuổi tính **tới thời điểm đã chọn**.
-- Bộ lọc, tìm kiếm, sắp xếp, gộp nhóm, số đếm mức độ và **Xuất Excel** đều áp dụng cho thời điểm đã chọn
-  (file `canh-bao-tai-thoi-diem_<YYYYMMDD_HHmm>.xlsx`, thêm cột "Trạng thái" và "Thời điểm clear").
-- Thời điểm nhập theo giờ hệ thống (`timezone`), không chọn được thời điểm ở tương lai; chế độ này không tự làm mới.
-  Bấm **"Về hiện tại"** để quay lại. Link có tham số `at=` nên gửi được cho người khác.
+### Tra cứu cảnh báo cũ
+
+Chọn chế độ ở thanh phía trên bộ lọc:
+
+| Chế độ | Hiển thị |
+|---|---|
+| **Đang diễn ra** (mặc định) | cảnh báo hiện tại, tự làm mới |
+| **Tại một thời điểm** | cảnh báo đang diễn ra tại đúng lúc đó; "Thời gian tồn" tính tới thời điểm đã chọn |
+| **Trong khoảng thời gian** | mọi cảnh báo **có diễn ra trong khoảng**, kể cả bắt đầu từ trước; tick "Chỉ cảnh báo phát sinh trong khoảng" để bỏ các cảnh báo bắt đầu từ trước. "Thời gian tồn" tính tới lúc clear, hoặc tới bây giờ nếu chưa clear |
+
+- Khoảng thời gian tối đa **31 ngày** mỗi lần tìm; chọn nhanh: 1 giờ, 24 giờ, 7 ngày qua, ca trước.
+- Có cột **Trạng thái** hiện tại: *Đang diễn ra* hoặc *Đã clear lúc …*. Mỗi lần phát sinh là một dòng.
+- Bộ lọc, tìm kiếm, sắp xếp, gộp nhóm, số đếm mức độ và **Xuất Excel** đều áp dụng (Excel thêm cột "Trạng thái" và
+  "Thời điểm clear").
+- Thời gian nhập theo giờ hệ thống (`timezone`), không phụ thuộc múi giờ của máy đang mở trang; không chọn được tương
+  lai. Hai chế độ tra cứu **không tự làm mới** (có banner nhắc); bấm **"Về hiện tại"** để quay lại. Link gửi được cho
+  người khác.
 - Dữ liệu lấy từ lịch sử phát sinh (`alert_occurrences`), có từ lúc TrucCa bắt đầu thu thập và giữ `retention_days`
   ngày (mặc định 90).
 
-API: `GET /api/alerts?at=2026-11-12T08:30:00` (giờ theo `timezone`, hoặc có múi giờ như `...Z`); cũng áp dụng cho
-`/api/alerts/filters` và `/api/alerts/export.xlsx`.
+API: `GET /api/alerts?at=2026-11-12T08:30:00` hoặc `?from=…&to=…&started_only=true` (giờ theo `timezone`, hoặc có múi
+giờ như `...Z`; bỏ `to` = tới hiện tại); cũng áp dụng cho `/api/alerts/filters` và `/api/alerts/export.xlsx`.
 
-API (dùng nội bộ cho giao diện): `GET /api/alerts?sort=starts_at|duration|alertname|summary|owner|application|severity&order=desc|asc`
+API (dùng nội bộ cho giao diện): `GET /api/alerts?sort=starts_at|duration|alertname|summary|owner|application|ip|severity&order=desc|asc`
 – mặc định `sort=starts_at&order=desc`.
 
 ## Mức độ (severity)
@@ -465,7 +487,8 @@ pytest -q                    # unit test: thời gian tồn, ca qua đêm, phát
 
 ### Test tích hợp (PostgreSQL thật)
 
-Kiểm tra API lọc mức độ, sắp xếp, Excel qua API, migration chạy lặp lại, phân quyền module Quản trị, redirect URL cũ.
+`test_alerts_page.py` chạy trang cảnh báo trên Chromium thật (cần `playwright install chromium`, không có thì bỏ qua).
+Các test còn lại kiểm tra API lọc mức độ, sắp xếp, Excel qua API, migration chạy lặp lại, phân quyền module Quản trị, redirect URL cũ.
 Cần một PostgreSQL dùng riêng cho test (user có quyền `CREATE DATABASE`; test tạo/xoá database `trucca_it`).
 Không đặt `TRUCCA_TEST_DATABASE_URL` thì các test này được bỏ qua và pytest báo rõ lý do.
 

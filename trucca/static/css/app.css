@@ -127,7 +127,7 @@ h3 { font-size: .9375rem; font-weight: 600; }
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .field label, .field .label { font-size: .8125rem; font-weight: 600; color: var(--ink-2); }
 .field .hint { font-size: .75rem; color: var(--muted); }
-input[type="text"], input[type="search"], input[type="password"], input[type="date"], select, textarea {
+input[type="text"], input[type="search"], input[type="password"], input[type="date"], input[type="datetime-local"], select, textarea {
   font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line);
   border-radius: var(--radius-s); min-height: 36px; padding: 6px 10px; width: 100%;
 }
@@ -151,12 +151,27 @@ input[aria-invalid="true"] { border-color: var(--red); }
 .banner .grow { flex: 1; }
 /* Tra cứu cảnh báo theo thời điểm */
 .timebar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--surface-2); }
-.timebar label { font-weight: 600; font-size: .8125rem; color: var(--ink-2); }
-.timebar input { width: auto; min-width: 220px; }
+.timepane { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.timepane label { font-weight: 600; font-size: .8125rem; color: var(--ink-2); }
+.timepane input[type="datetime-local"] { width: auto; min-width: 210px; min-height: 32px; padding: 3px 8px; }
+.timepane .form-error:empty { display: none; }
+.segmented { display: inline-flex; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--surface); }
+.segmented label { position: relative; cursor: pointer; }
+.segmented label + label { border-left: 1px solid var(--line); }
+.segmented input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.segmented span { display: block; padding: 5px 12px; font-size: .8125rem; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.segmented label:first-of-type span { border-radius: 5px 0 0 5px; }
+.segmented label:last-of-type span { border-radius: 0 5px 5px 0; }
+.segmented label:hover span { color: var(--accent); }
+.segmented input:checked + span { background: var(--accent); color: var(--accent-ink); }
+.segmented input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
 .timebar .presets { display: flex; flex-wrap: wrap; gap: 6px; }
-.timebar .hint { color: var(--muted); font-size: .75rem; }
 .timebar.on { background: var(--accent-soft); }
-.timebar.on input { border-color: var(--accent); }
+/* Cảnh báo mới xuất hiện từ lần tải trước */
+.newbar button { display: block; width: 100%; border: 0; border-bottom: 1px solid var(--line); padding: 8px 16px; font: inherit; font-weight: 600; text-align: left; cursor: pointer; background: var(--accent-soft); color: var(--accent); }
+.newbar button:hover { text-decoration: underline; }
+table.data tbody tr.is-new td { background: var(--accent-soft); }
+.tag.tag-new { background: var(--accent); color: var(--accent-ink); }
 .st { display: inline-block; font-size: .75rem; font-weight: 600; padding: 1px 8px; border-radius: 99px; white-space: nowrap; }
 .st-active { background: var(--red-soft); color: var(--red); }
 .st-resolved { background: var(--green-soft); color: var(--green); }
@@ -169,6 +184,7 @@ table.alerts .status small { display: block; color: var(--muted); font-size: .75
 .conn { display: inline-flex; align-items: center; gap: 6px; font-size: .8125rem; font-weight: 600; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); background: var(--surface); }
 .conn::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--age-0); }
 .conn.ok { color: var(--green); } .conn.ok::before { background: var(--green); }
+.conn.warn { color: var(--amber); } .conn.warn::before { background: var(--amber); }
 .conn.down { color: var(--red); } .conn.down::before { background: var(--red); }
 
 /* ---------- Tổng quan & thanh tuổi cảnh báo (điểm nhấn) ---------- */
@@ -225,6 +241,7 @@ table.alerts .multi { color: var(--red); font-weight: 700; font-size: .8125rem; 
 table.alerts .sum { color: var(--ink-2); min-width: 240px; word-break: break-word; }
 table.alerts .dur { font-weight: 700; white-space: nowrap; }
 table.alerts tr.lvl-2 .dur, table.alerts tr.lvl-3 .dur, table.alerts tr.lvl-4 .dur { color: var(--amber); }
+table.alerts .ip { white-space: nowrap; }
 table.alerts .missing { color: var(--muted); font-style: italic; }
 .tag { display: inline-block; font-size: .6875rem; font-weight: 600; padding: 0 6px; border-radius: 4px; background: var(--line-2); color: var(--muted); margin-left: 6px; vertical-align: 1px; }
 /* Mức độ (đã chuẩn hoá): critical | warning | other */
@@ -304,6 +321,10 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
   .userbox .who { display: none; }
   .overview { grid-template-columns: 1fr; gap: 16px; }
   .toolbar { grid-template-columns: 1fr 1fr; }
+  .segmented { display: flex; width: 100%; }
+  .segmented label { flex: 1 1 auto; }
+  .segmented span { white-space: normal; text-align: center; padding: 6px 8px; height: 100%; display: grid; place-items: center; }
+  .timepane, .timepane input[type="datetime-local"] { width: 100%; }
   .grid-2 { grid-template-columns: 1fr; }
   .login-page { grid-template-columns: 1fr; }
   .login-side { padding: 28px 20px; gap: 20px; }

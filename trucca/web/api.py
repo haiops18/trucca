@@ -18,9 +18,11 @@ from ..alerts_query import (
     DEFAULT_ORDER,
     DEFAULT_SORT,
     AlertFilter,
+    Lookup,
     age_buckets,
+    count_new,
     fetch_active,
-    fetch_at,
+    fetch_history,
     filter_age,
     filter_options,
     format_start,
@@ -35,7 +37,7 @@ from ..config import ConfigError
 from ..export_xlsx import build_alerts_xlsx
 from ..reports import service as reports
 from ..reports.service import ReportError
-from ..timeutil import current_shift, utcnow
+from ..timeutil import current_shift, finished_shifts_between, utcnow
 from .deps import (
     PASSWORD_PAGE,
     SESSION_COOKIE,
@@ -140,6 +142,12 @@ AT_PARAM = Query("", max_length=40, description="Thời điểm tra cứu (ISO, 
                                                 "Bỏ trống = cảnh báo đang diễn ra.")
 
 
+FROM_PARAM = Query("", alias="from", max_length=40, description="Tra theo khoảng: thời điểm bắt đầu.")
+TO_PARAM = Query("", alias="to", max_length=40, description="Tra theo khoảng: thời điểm kết thúc (trống = hiện tại).")
+STARTED_PARAM = Query(False, description="Tra theo khoảng: chỉ lấy cảnh báo phát sinh trong khoảng.")
+MAX_RANGE = timedelta(days=31)
+
+
 def parse_at(raw: str, tz: Any, now: datetime) -> datetime | None:
     """Tham số `at` -> datetime UTC. Chuỗi không có múi giờ hiểu theo timezone trong config.
 
@@ -160,34 +168,93 @@ def parse_at(raw: str, tz: Any, now: datetime) -> datetime | None:
     return at
 
 
-def _rows(request: Request, f: AlertFilter, group: bool, min_hours: float | None, max_hours: float | None,
-          with_buckets: bool = False, at: datetime | None = None,
-          ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Trả về (dòng hiển thị, nhóm tuổi). Nhóm tuổi tính trên tập đã lọc, TRƯỚC khi lọc theo tuổi.
+def _bad_range(message: str, code: str = "invalid_range") -> HTTPException:
+    return HTTPException(400, detail={"code": code, "message": message})
 
-    `at` = None: cảnh báo đang diễn ra; có `at`: cảnh báo đang diễn ra tại thời điểm đó (thời gian tồn tính tới `at`,
-    kèm trạng thái hiện tại). Dùng chung cho bảng web và Excel, nên Excel xuất đúng thứ tự đang hiển thị.
+
+def parse_lookup(at: str, start: str, end: str, started_only: bool, tz: Any, now: datetime) -> Lookup | None:
+    """Tham số `at` hoặc `from`/`to` -> phạm vi tra cứu; không có tham số nào -> None (đang diễn ra)."""
+    moment = parse_at(at, tz, now)
+    start_dt, end_dt = parse_at(start, tz, now), parse_at(end, tz, now)
+    if start_dt is None and end_dt is None:
+        return Lookup.at(moment) if moment else None
+    if moment:
+        raise _bad_range("Chỉ chọn một trong hai: xem tại một thời điểm hoặc tìm theo khoảng thời gian")
+    if start_dt is None:
+        raise _bad_range("Chọn thời gian bắt đầu của khoảng cần tìm")
+    end_dt = end_dt or now
+    if start_dt >= end_dt:
+        raise _bad_range("Thời gian bắt đầu phải trước thời gian kết thúc")
+    if end_dt - start_dt > MAX_RANGE:
+        raise _bad_range(f"Chỉ tìm được tối đa {MAX_RANGE.days} ngày mỗi lần, hãy thu hẹp khoảng thời gian",
+                         "range_too_long")
+    return Lookup(start_dt, end_dt, is_range=True, started_only=started_only)
+
+
+def lookup_param(request: Request, at: str = AT_PARAM, start: str = FROM_PARAM, end: str = TO_PARAM,
+                 started_only: bool = STARTED_PARAM) -> Lookup | None:
+    return parse_lookup(at, start, end, started_only, state(request).config.tz, utcnow())
+
+
+def _ref_time(lookup: Lookup | None) -> datetime:
+    """Mốc tính thời gian tồn: thời điểm đang xem, hoặc hiện tại (đang diễn ra / tra theo khoảng)."""
+    return lookup.end if lookup and not lookup.is_range else utcnow()
+
+
+def _fetch(request: Request, f: AlertFilter, lookup: Lookup | None) -> list[dict[str, Any]]:
+    engine = state(request).engine
+    return fetch_history(engine, f, lookup) if lookup else fetch_active(engine, f)
+
+
+def _rows(request: Request, f: AlertFilter, group: bool, min_hours: float | None, max_hours: float | None,
+          lookup: Lookup | None = None, with_buckets: bool = False, new_since: datetime | None = None,
+          ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Trả về (dòng hiển thị, nhóm tuổi, số cảnh báo mới kể từ `new_since`).
+
+    Nhóm tuổi tính trên tập đã lọc, TRƯỚC khi lọc theo tuổi.
+
+    `lookup` = None: cảnh báo đang diễn ra; ngược lại là tra cứu lịch sử, kèm trạng thái hiện tại (xem Lookup).
+    Dùng chung cho bảng web và Excel, nên Excel xuất đúng thứ tự đang hiển thị.
     """
     st = state(request)
-    ref = at or utcnow()
+    ref = _ref_time(lookup)
     f = f.normalized()
-    raw = fetch_at(st.engine, f, at) if at else fetch_active(st.engine, f)
+    raw = _fetch(request, f, lookup)
     buckets = age_buckets(raw, ref, st.config.report.handover_threshold_hours) if with_buckets else []
     raw = filter_age(raw, ref, min_hours, max_hours)
     missing = st.config.display.missing_label_text
     tz = st.config.tz
-    rows = (group_rows(raw, ref, missing, tz, f.sort, f.order) if group
-            else present_rows(raw, ref, missing, tz))
-    return rows, buckets
+    rows = (group_rows(raw, ref, missing, tz, f.sort, f.order, new_since) if group
+            else present_rows(raw, ref, missing, tz, new_since))
+    return rows, buckets, count_new(raw, new_since)
 
 
 def _severity_counts(request: Request, f: AlertFilter, min_hours: float | None,
-                     max_hours: float | None, at: datetime | None = None) -> dict[str, int]:
+                     max_hours: float | None, lookup: Lookup | None = None) -> dict[str, int]:
     """Đếm theo mức độ với các bộ lọc khác đang áp dụng (bỏ qua chính bộ lọc mức độ)."""
-    engine = state(request).engine
-    f2 = replace(f.normalized(), severity="")
-    raw = fetch_at(engine, f2, at) if at else fetch_active(engine, f2)
-    return severity_counts(filter_age(raw, at or utcnow(), min_hours, max_hours))
+    raw = _fetch(request, replace(f.normalized(), severity=""), lookup)
+    return severity_counts(filter_age(raw, _ref_time(lookup), min_hours, max_hours))
+
+
+def _lookup_json(request: Request, lookup: Lookup) -> dict[str, Any]:
+    """Thông tin phạm vi đang tra cứu, để giao diện nói rõ người dùng đang xem gì."""
+    st = state(request)
+    tz = st.config.tz
+    since = reports.first_collection_time(st.engine)
+    out: dict[str, Any] = {
+        # Dữ liệu lịch sử chỉ có từ khi TrucCa bắt đầu thu thập và trong retention_days
+        "data_since": since.isoformat() if since else None,
+        "data_since_display": format_start(since, tz) if since else "",
+        "before_data": since is None or lookup.start < since,
+        "retention_days": st.config.retention_days,
+    }
+    if lookup.is_range:
+        out.update({"from": lookup.start.isoformat(), "from_display": format_start(lookup.start, tz),
+                    "to": lookup.end.isoformat(), "to_display": format_start(lookup.end, tz),
+                    "started_only": lookup.started_only})
+    else:
+        out.update({"at": lookup.start.isoformat(), "at_display": format_start(lookup.start, tz)})
+    return out
 
 
 @router.get("/api/alerts")
@@ -205,24 +272,30 @@ def list_alerts(
     max_hours: float | None = Query(None, gt=0),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=10, le=1000),
-    at: str = AT_PARAM,
+    new_since: datetime | None = Query(None, description="Đếm/đánh dấu cảnh báo ghi nhận sau mốc này "
+                                                         "(dùng `data_version` của lần tải trước)."),
     _: CurrentUser = Depends(api_user_ready),
+    lookup: Lookup | None = Depends(lookup_param),
 ) -> dict[str, Any]:
     st = state(request)
     now = utcnow()
-    at_dt = parse_at(at, st.config.tz, now)
+    # Đọc TRƯỚC khi truy vấn: cảnh báo ghi vào DB sau mốc này sẽ được báo mới ở lần tải sau, không bị sót
+    collector = st.collector.status.as_dict()
+    if new_since and new_since.tzinfo is None:
+        new_since = new_since.replace(tzinfo=UTC)
     f = _alert_filter(q, application, owner, alertname, severity, sort, order)
-    rows, buckets = _rows(request, f, group, min_hours, max_hours, with_buckets=True, at=at_dt)
+    rows, buckets, new_count = _rows(request, f, group, min_hours, max_hours, lookup, with_buckets=True,
+                                     new_since=None if lookup else new_since)
     total = len(rows)
     pages = max(1, math.ceil(total / page_size))
     page = min(page, pages)
     items = strip_internal(rows[(page - 1) * page_size: page * page_size])
     out: dict[str, Any] = {
-        "mode": "history" if at_dt else "live",
+        "mode": "live" if lookup is None else "range" if lookup.is_range else "history",
         "items": items,
         "sort": f.normalized().sort,
         "order": f.normalized().order,
-        "severity_counts": _severity_counts(request, f, min_hours, max_hours, at_dt),
+        "severity_counts": _severity_counts(request, f, min_hours, max_hours, lookup),
         "total": total,
         "total_alerts": sum(r["count"] for r in rows),
         "page": page,
@@ -231,27 +304,19 @@ def list_alerts(
         "age_buckets": buckets,
         "handover_threshold_hours": st.config.report.handover_threshold_hours,
         "generated_at": now.isoformat(),
-        "collector": st.collector.status.as_dict(),
+        "collector": collector,
+        "data_version": collector["last_success_at"],
+        "new_count": new_count,
     }
-    if at_dt:
-        since = reports.first_collection_time(st.engine)
-        out.update({
-            "at": at_dt.isoformat(),
-            "at_display": format_start(at_dt, st.config.tz),
-            # Dữ liệu lịch sử chỉ có từ khi TrucCa bắt đầu thu thập và trong retention_days
-            "data_since": since.isoformat() if since else None,
-            "data_since_display": format_start(since, st.config.tz) if since else "",
-            "before_data": since is None or at_dt < since,
-            "retention_days": st.config.retention_days,
-        })
+    if lookup:
+        out.update(_lookup_json(request, lookup))
     return out
 
 
 @router.get("/api/alerts/filters")
-def alert_filters(request: Request, at: str = AT_PARAM,
-                  _: CurrentUser = Depends(api_user_ready)) -> dict[str, list[str]]:
-    st = state(request)
-    return filter_options(st.engine, parse_at(at, st.config.tz, utcnow()))
+def alert_filters(request: Request, _: CurrentUser = Depends(api_user_ready),
+                  lookup: Lookup | None = Depends(lookup_param)) -> dict[str, list[str]]:
+    return filter_options(state(request).engine, lookup)
 
 
 @router.get("/api/alerts/export.xlsx")
@@ -267,21 +332,25 @@ def export_alerts(
     group: bool = False,
     min_hours: float | None = Query(None, ge=0),
     max_hours: float | None = Query(None, gt=0),
-    at: str = AT_PARAM,
     user: CurrentUser = Depends(api_user_ready),
+    lookup: Lookup | None = Depends(lookup_param),
 ) -> Response:
     st = state(request)
     now = utcnow()
-    at_dt = parse_at(at, st.config.tz, now)
+    tz = st.config.tz
     f = _alert_filter(q, application, owner, alertname, severity, sort, order)
-    rows, _ = _rows(request, f, group, min_hours, max_hours, at=at_dt)
-    content = build_alerts_xlsx(rows, now, tz=st.config.tz, at=at_dt)
-    if at_dt:
-        filename = f"canh-bao-tai-thoi-diem_{at_dt.astimezone(st.config.tz):%Y%m%d_%H%M}.xlsx"
+    rows, _, _ = _rows(request, f, group, min_hours, max_hours, lookup)
+    content = build_alerts_xlsx(rows, now, tz=tz, lookup=lookup)
+    if lookup is None:
+        filename = f"canh-bao-dang-dien-ra_{now.astimezone(tz):%Y%m%d_%H%M}.xlsx"
+    elif lookup.is_range:
+        start, end = (t.astimezone(tz).strftime("%Y%m%d_%H%M") for t in (lookup.start, lookup.end))
+        filename = f"canh-bao_{start}_den_{end}.xlsx"
     else:
-        filename = f"canh-bao-dang-dien-ra_{now.astimezone(st.config.tz):%Y%m%d_%H%M}.xlsx"
+        filename = f"canh-bao-tai-thoi-diem_{lookup.start.astimezone(tz):%Y%m%d_%H%M}.xlsx"
     log.info("alerts_exported", extra={"user": user.username, "rows": len(rows),
-                                       "at": at_dt.isoformat() if at_dt else None})
+                                       "from": lookup.start.isoformat() if lookup else None,
+                                       "to": lookup.end.isoformat() if lookup else None})
     return Response(
         content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -295,6 +364,8 @@ def status(request: Request, _: CurrentUser = Depends(api_user_ready)) -> dict[s
     cfg = st.config
     now = utcnow()
     cur = current_shift(cfg.shifts, now, cfg.tz)
+    finished = finished_shifts_between(cfg.shifts, now - timedelta(days=2), now, cfg.tz)
+    prev = finished[-1] if finished else None
     return {
         "version": __version__,
         "server_time": now.isoformat(),
@@ -306,6 +377,8 @@ def status(request: Request, _: CurrentUser = Depends(api_user_ready)) -> dict[s
         "poll_interval_seconds": cfg.alertmanager.poll_interval_seconds,
         "shifts": [{"name": s.name, "label": s.label} for s in cfg.shifts],
         "current_shift": {"name": cur.name, "date": cur.report_date.isoformat()} if cur else None,
+        "previous_shift": {"name": prev.name, "start": prev.start.isoformat(), "end": prev.end.isoformat()}
+        if prev else None,
     }
 
 
